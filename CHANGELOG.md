@@ -4,6 +4,20 @@ All notable changes to matscipy-neighbours are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Core
+
+- **Fix:** a process forked after the library had run a parallel region (e.g.
+  `multiprocessing` with the `fork` start method, PyTorch `DataLoader` workers
+  on Linux) hung in its first search, waiting for GNU OpenMP's thread pool,
+  whose threads `fork()` does not copy. Such a process now runs every search
+  serially.
+- Host loops over fewer than 512 atoms run serially instead of in an OpenMP
+  team, which is no faster there and oversubscribes the cores when several
+  processes search at once. `MATSCIPY_NEIGHBOURS_MIN_PARALLEL` sets the
+  threshold. Results are identical either way.
+
 ## [1.1.0] - 2026-10-06
 
 ### Core
