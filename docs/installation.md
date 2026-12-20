@@ -75,6 +75,28 @@ ctest --test-dir build --output-on-failure
 
 OpenMP is detected automatically; without it the core builds single-threaded.
 
+### Threads and multiple processes
+
+The CPU search runs in an OpenMP team only for systems of at least 512 atoms;
+smaller ones run serially, because a team is no faster there. Set
+`MATSCIPY_NEIGHBOURS_MIN_PARALLEL` (read once per process) to change the
+threshold, e.g. `0` to always use a team.
+
+A process forked after the library has run in parallel (`multiprocessing` with
+the default `fork` start method on Linux, PyTorch `DataLoader` workers) runs
+every search serially: GNU OpenMP's thread pool does not survive `fork()`, and
+using it in the child would hang.
+
+Several processes on one machine, each with a team of the default size, compete
+for the cores. GNU OpenMP threads spin after each parallel region before they
+sleep, and with the default spin the competing teams run tens of times slower
+than serial code. The Python package therefore loads its OpenMP runtime with
+`GOMP_SPINCOUNT=1000`, which keeps a single process as fast and several close
+to serial speed; the setting is removed from the environment again after the
+import, and an `OMP_WAIT_POLICY` or `GOMP_SPINCOUNT` of your own is used
+instead. `OMP_NUM_THREADS=1` is still the best choice for test runners and
+worker pools.
+
 To use the package from the build tree, put the built extension and the
 pure-Python wrapper on `PYTHONPATH`:
 

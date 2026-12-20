@@ -29,7 +29,7 @@ jobs:
         buildplat:
           - [ubuntu-24.04, manylinux, x86_64]
           - [ubuntu-24.04-arm, manylinux, aarch64]
-          - [macos-14, macosx, arm64]
+          - [macos-15, macosx, arm64]
           - [windows-2022, win, AMD64]
         python: [cp310, cp311, cp312, cp313, cp314]
       fail-fast: false

@@ -26,6 +26,7 @@
 #include "cell_list.hh"
 #include "error.hh"
 #include "neighbour_visit.hh"
+#include "parallel.hh"
 #include "tools.hh"
 
 namespace matscipy {
@@ -42,7 +43,7 @@ void build_pairs(const NeighbourContext &ctx, const Query &q, index_t nat,
                  int quantities, NeighbourList &out) {
     std::vector<index_t> offset(nat + 1, 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
+#pragma omp parallel for schedule(dynamic, 256) if(use_parallel(nat))
 #endif
     for (index_t si = 0; si < nat; si++) {
         index_t count = 0;
@@ -67,7 +68,7 @@ void build_pairs(const NeighbourContext &ctx, const Query &q, index_t nat,
     if (want_shift) out.shift.resize(3 * npairs);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
+#pragma omp parallel for schedule(dynamic, 256) if(use_parallel(nat))
 #endif
     for (index_t si = 0; si < nat; si++) {
         const index_t i = ctx.sorted_atom[si];
@@ -182,7 +183,7 @@ static error_t neighbour_list_body(int quantities, const real_t cell_origin[3],
     std::vector<index_t> raw(3 * nat);
     bool all_finite = true;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(&& : all_finite)
+#pragma omp parallel for schedule(static) reduction(&& : all_finite) if(use_parallel(nat))
 #endif
     for (index_t a = 0; a < nat; a++) {
         all_finite = all_finite && std::isfinite(r[3 * a]) &&
@@ -204,7 +205,7 @@ static error_t neighbour_list_body(int quantities, const real_t cell_origin[3],
     std::vector<real_t> per_atom_s(per_atom_cutoff ? nat : 0);
     std::vector<index_t> types_s(types ? nat : 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(nat))
 #endif
     for (index_t s = 0; s < nat; s++) {
         const index_t a = cg.sorted_atom[s];
@@ -333,7 +334,7 @@ static error_t neighbour_matrix_body(const real_t cell_origin[3],
 
     bool overflow = false;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|| : overflow)
+#pragma omp parallel for schedule(static) reduction(|| : overflow) if(use_parallel(nat))
 #endif
     for (index_t i = 0; i < nat; i++) {
         const index_t deg = off[i + 1] - off[i];
