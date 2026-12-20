@@ -17,6 +17,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
   team, which is no faster there and oversubscribes the cores when several
   processes search at once. `MATSCIPY_NEIGHBOURS_MIN_PARALLEL` sets the
   threshold. Results are identical either way.
+- The Python package loads its GNU OpenMP runtime with `GOMP_SPINCOUNT=1000`
+  unless `OMP_WAIT_POLICY` or `GOMP_SPINCOUNT` is set. With the default spin,
+  four processes searching 864 atoms at once on four cores took 126 ms per
+  search instead of 2.6 ms serially; they now take about 2.8 ms, and a single
+  process is as fast as before. The variable is set only for the import, so
+  other libraries never see it.
 
 ## [1.1.0] - 2026-10-06
 
