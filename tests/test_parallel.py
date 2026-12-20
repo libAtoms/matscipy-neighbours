@@ -5,7 +5,6 @@ environment once per process, and a hang must fail the test, not stall the
 suite.
 """
 
-import io
 import os
 import subprocess
 import sys
@@ -39,10 +38,12 @@ _PRELUDE = textwrap.dedent("""
 
 def _run(code, timeout=120, **env):
     environ = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), **env)
-    return subprocess.run(
+    result = subprocess.run(
         [sys.executable, "-c", _PRELUDE + textwrap.dedent(code)],
-        env=environ, capture_output=True, text=True, timeout=timeout, check=True,
-    ).stdout
+        env=environ, capture_output=True, text=True, timeout=timeout,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
@@ -67,24 +68,14 @@ def test_parallel_and_serial_searches_agree(rep):
     # The same search, edge for edge in the same order, with every loop forced
     # serial and with every loop allowed to run in a team.
     code = """
-        import sys
         i, j, S = search(%d)
-        np.save(sys.stdout.buffer, np.column_stack([i, j, S]))
+        print(np.column_stack([i, j, S]).tolist())
     """ % rep
-
-    def results(min_parallel):
-        environ = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path),
-                       OMP_NUM_THREADS="4",
-                       MATSCIPY_NEIGHBOURS_MIN_PARALLEL=str(min_parallel))
-        raw = subprocess.run([sys.executable, "-c", _PRELUDE + textwrap.dedent(code)],
-                             env=environ, capture_output=True, timeout=120,
-                             check=True).stdout
-        return np.load(io.BytesIO(raw))
-
-    serial = results(10**9)
-    parallel = results(0)
-    assert len(serial) > 0
-    np.testing.assert_array_equal(serial, parallel)
+    serial = _run(code, OMP_NUM_THREADS="4",
+                  MATSCIPY_NEIGHBOURS_MIN_PARALLEL=str(10**9))
+    parallel = _run(code, OMP_NUM_THREADS="4", MATSCIPY_NEIGHBOURS_MIN_PARALLEL="0")
+    assert len(serial) > 2
+    assert serial == parallel
 
 
 @pytest.mark.parametrize("user_setting", [None, ("GOMP_SPINCOUNT", "123"),
