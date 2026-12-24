@@ -437,7 +437,8 @@ def test_vmap_of_large_structures_uses_cell_lists(monkeypatch, device, build):
         one_by_one = f(R)
     assert not np.any(batched[3]) and not np.any(one_by_one[3])
     for b in range(2):
-        assert _batched_rows(*batched[:3], b) == _batched_rows(*one_by_one[:3], b) == _reference(R[b], c, pbc, 6.0)
+        reference = _reference(np.asarray(R[b]), c, pbc, 6.0)
+        assert _batched_rows(*batched[:3], b) == _batched_rows(*one_by_one[:3], b) == reference
 
 
 @pytest.mark.parametrize("device, build", _builds())
