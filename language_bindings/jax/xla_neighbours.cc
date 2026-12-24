@@ -128,6 +128,16 @@ void to_double(const ffi::AnyBuffer &b, std::vector<double> &out) {
     }
 }
 
+ffi::Error square_cutoffs(std::vector<double> &cutoffs, double cutoff) {
+    for (double &v : cutoffs) {
+        if (!(v <= cutoff))
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                              "matscipy-neighbours: a per-type cutoff is above `cutoff`");
+        v *= v;
+    }
+    return ffi::Error::Success();
+}
+
 }  // namespace xla_neighbours
 
 using namespace xla_neighbours;
@@ -151,7 +161,7 @@ static ffi::Error NeighbourMatrixCpu(ffi::AnyBuffer pos, ffi::AnyBuffer cell,
     std::vector<index_t> ty;
     if (m > 0) {
         to_double(cutoffs, pt);
-        for (double &v : pt) v *= v;                /* the core takes squared cutoffs */
+        if (auto e = square_cutoffs(pt, cutoff); e.failure()) return e;
         ty.assign(types.typed_data(), types.typed_data() + n);
     }
     const double origin[3] = {0, 0, 0};

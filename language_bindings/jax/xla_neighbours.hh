@@ -38,6 +38,10 @@ ffi::Error check_batched_inputs(const ffi::AnyBuffer &pos, const ffi::AnyBuffer 
                                 const ffi::Buffer<ffi::S32> &types, const ffi::AnyBuffer &cutoffs,
                                 int64_t B, int64_t N, int64_t K, int64_t &ncutoffs);
 
+/* Square the per-type cutoffs [m, m], as the core takes them. An error if one is above `cutoff`,
+   which would silently cut it short. */
+ffi::Error square_cutoffs(std::vector<double> &cutoffs, double cutoff);
+
 /* A host float32 or float64 buffer as doubles. */
 void to_double(const ffi::AnyBuffer &b, std::vector<double> &out);
 

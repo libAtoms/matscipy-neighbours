@@ -172,7 +172,7 @@ runs in float64. The outputs are int32: `shift` is the cell shift of each slot,
 so cells smaller than the cutoff work, and `D` can be formed from the positions
 being differentiated. `overflow` (a device scalar) is 1 when a row was clipped.
 Per-type cutoffs: pass `types` (int, `[n]`) and `cutoffs` (`[m, m]`, symmetric,
-not squared).
+not squared). `cutoff` is then optional, and an error if it is below their largest.
 
 On CUDA the regular build waits for and reads back from the device several
 times per call (sizes, flags, the cell). `xla.plan` + `xla.neighbour_matrix_planned`

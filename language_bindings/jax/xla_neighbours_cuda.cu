@@ -96,13 +96,18 @@ static ffi::Error NeighbourMatrixCuda(cudaStream_t stream, ffi::AnyBuffer pos, f
     int64_t m = 0;
     if (auto e = check_inputs(pos, cell, types, cutoffs, n, K, m); e.failure()) return e;
     cudaError_t ce;
+    if (n == 0) {                                                /* CUDA rejects empty launches */
+        set_scalar<<<1, 1, 0, stream>>>(overflow->typed_data(), 0);
+        if ((ce = cudaGetLastError()) != cudaSuccess) return cuda_error(ce, "empty structure");
+        return ffi::Error::Success();
+    }
     std::vector<double> c, pt;
     if ((ce = to_host_double(cell, c, stream)) != cudaSuccess)   /* also: positions are ready */
         return cuda_error(ce, "reading the cell");
     std::vector<index_t> ty;
     if (m > 0) {
         if ((ce = to_host_double(cutoffs, pt, stream)) != cudaSuccess) return cuda_error(ce, "reading cutoffs");
-        for (double &v : pt) v *= v;
+        if (auto e = square_cutoffs(pt, cutoff); e.failure()) return e;
         std::vector<int32_t> t32(n);
         if ((ce = cudaMemcpyAsync(t32.data(), types.typed_data(), n * sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, stream)) != cudaSuccess ||
