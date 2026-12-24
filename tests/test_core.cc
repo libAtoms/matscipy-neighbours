@@ -16,10 +16,16 @@
 #include <random>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "cell_list.hh"
 #include "error.hh"
 #include "first_neighbours.hh"
 #include "neighbour_list.hh"
+#include "neighbour_matrix_batched.hh"
 #include "segment_sum.hh"
 #include "triplet_list.hh"
 
@@ -547,3 +553,36 @@ TEST(SegmentSum, RejectsBadRowStarts) {
     EXPECT_EQ(segment_sum(2, beyond.data(), 4, 1, v.data(), out.data()),
               NL_INVALID_ARGUMENT);
 }
+
+#if defined(__unix__) || defined(__APPLE__)
+/* GNU OpenMP's threads are not copied by fork(): a parallel region in the child waits for them
+   forever, so it must run serially there (parallel.hh). */
+TEST(NeighbourMatrixBatched, WorksAfterFork) {
+    const index_t B = 64, N = 64, K = 64;   /* enough work for threads */
+    std::mt19937 rng(0);
+    std::uniform_real_distribution<double> uniform(0, 8);
+    std::vector<double> pos(3 * B * N), cells(9 * B, 0.0);
+    for (double &x : pos) x = uniform(rng);
+    for (index_t b = 0; b < B; b++)
+        for (int k = 0; k < 3; k++) cells[9 * b + 4 * k] = 8;
+    const std::vector<std::int32_t> n_atoms(B, N), pbc(B, 7);
+    auto build = [&] {
+        std::vector<std::int32_t> idx(B * N * K), shift(3 * B * N * K), count(B * N), status(2 * B);
+        EXPECT_EQ(neighbour_matrix_batched(B, N, n_atoms.data(), pos.data(), cells.data(), false, pbc.data(),
+                                           3.0, nullptr, nullptr, 0, K, idx.data(), shift.data(),
+                                           count.data(), status.data()),
+                  NL_SUCCESS);
+        return count;
+    };
+    const auto expected = build();
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        alarm(20);   /* ends the child if it hangs */
+        _exit(build() == expected ? 0 : 1);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "wait status " << status;
+}
+#endif
