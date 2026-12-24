@@ -15,6 +15,7 @@
 #include <cmath>
 
 #include "error.hh"
+#include "parallel.hh"
 
 namespace matscipy {
 namespace {
@@ -26,7 +27,7 @@ void batched_host(index_t B, index_t N, const std::int32_t *n_atoms, const T *po
                   std::int32_t *status) {
     for (index_t a = 0; a < 2 * B; a++) status[a] = 0;
     /* threads only for enough work: a wake-up costs more than a small batch's whole search */
-    const bool par = double(B) * double(N) * double(N) > 65536.0;
+    const bool par = double(B) * double(N) * double(N) > 65536.0 && use_parallel(B * N);
 #pragma omp parallel for schedule(dynamic, 16) if (par)
     for (index_t t = 0; t < B * N; t++) {
         const index_t b = t / N, i = t % N;
