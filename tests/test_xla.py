@@ -361,3 +361,109 @@ def test_no_atoms(device, dtype):
             jnp.zeros((0, 3), dtype), 5 * jnp.eye(3, dtype=dtype), 6.0, (True,) * 3, 8)
         assert idx.shape == (0, 8) and shift.shape == (0, 8, 3) and count.shape == (0,)
         assert int(overflow) == 0
+
+
+# ------------------------------------------------------------------ inputs of the batched build
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_batched_per_type_cutoffs_that_round_up_in_float32(device, dtype):
+    r, c, pbc = GEOMETRIES["small"]
+    kw = dict(types=_types(len(r)), cutoffs=np.array([[6.3, 5.4], [5.4, 4.5]]))
+    with _device(device):
+        R, C = jnp.asarray(r, dtype), jnp.asarray(c, dtype)
+        alone = xla.neighbour_matrix(R, C, None, pbc, 128, **kw)
+        for cutoff in [None, 6.3]:
+            idx, shift, count, status = xla.neighbour_matrix_batched(R[None], C[None], cutoff, pbc, 128, **kw)
+            assert np.asarray(status).tolist() == [[0, 0]]
+            assert _batched_rows(idx, shift, count, 0) == _rows(*alone[:3]) != []
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", [list, tuple, np.array, jnp.array])
+def test_pbc_per_structure(device, kind):
+    r, c, _ = GEOMETRIES["small"]
+    pbc = [(True, True, False), (False, False, False), (True, True, True)]
+    with _device(device):
+        R, C = jnp.stack([jnp.asarray(r)] * 3), jnp.asarray(c)
+        idx, shift, count, _ = xla.neighbour_matrix_batched(R, C, 6.0, kind(pbc), 96)
+        for b in range(3):
+            assert _batched_rows(idx, shift, count, b) == _reference(r, c, pbc[b], 6.0)
+        with pytest.raises(ValueError, match="pbc must be"):
+            xla.neighbour_matrix_batched(R, C, 6.0, pbc[:2], 96)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_distant_atom_is_invalid_along_a_periodic_axis(device, dtype):
+    """1e30 does not fit an integer: on a GPU the loop over images would never end."""
+    r, c, _ = GEOMETRIES["small"]
+    pbc = [(True, True, True), (True, True, False), (True, True, True)]
+    with _device(device):
+        R = jnp.stack([jnp.asarray(r, dtype)] * 3).at[:2, 5, 2].set(1e30)
+        idx, shift, count, status = xla.neighbour_matrix_batched(R, jnp.asarray(c, dtype), 6.0, pbc, 96)
+        near = R[1].at[5, 2].set(1e4)                                  # out of reach just as well
+    assert np.asarray(status).tolist() == [[0, 1], [0, 0], [0, 0]]
+    assert np.all(np.asarray(count)[0] == 0)
+    for b, x in [(1, near), (2, R[2])]:
+        assert _batched_rows(idx, shift, count, b) == _reference(np.asarray(x, float),
+                                                                 np.asarray(jnp.asarray(c, dtype), float), pbc[b], 6.0)
+
+
+@pytest.mark.parametrize("device, build", _builds())
+def test_vmap_flags_invalid_structures(device, build):
+    r, c, pbc = GEOMETRIES["small"]
+    with _device(device):
+        R = jnp.stack([jnp.asarray(r)] * 3).at[1, 0, 0].set(jnp.nan)
+        _, _, count, status = jax.vmap(lambda R: build(R, jnp.asarray(c), 6.0, pbc, 96))(R)
+        clipped = jax.vmap(lambda R: build(R, jnp.asarray(c), 6.0, pbc, 8))(R)[3]
+    status, clipped = np.asarray(status), np.asarray(clipped)
+    if status.ndim == 2:                                               # planned: (overflow, invalid)
+        status, clipped = status @ [1, 2], clipped @ [1, 2]
+    assert status.tolist() == [0, 2, 0]
+    assert [v & 1 for v in clipped.tolist()][::2] == [1, 1] and clipped[1] & 2
+    assert np.asarray(count).any(axis=1).tolist() == [True, False, True]
+
+
+@pytest.mark.parametrize("device, build", _builds())
+def test_vmap_of_large_structures_uses_cell_lists(monkeypatch, device, build):
+    r, c, pbc = GEOMETRIES["small"]
+    with _device(device):
+        R, C = jnp.stack([jnp.asarray(r), jnp.asarray(r) + 0.1]), jnp.asarray(c)
+        f = lambda R: jax.vmap(lambda R: build(R, C, 6.0, pbc, 96))(R)     # noqa: E731
+        batched = f(R)
+        assert xla._BATCHED in jax.jit(f).lower(R).as_text()
+        monkeypatch.setattr(xla, "VMAP_BATCHED_MAX_ATOMS", len(r) - 1)
+        assert xla._BATCHED not in jax.jit(lambda R: f(R)).lower(R).as_text()
+        one_by_one = f(R)
+    assert not np.any(batched[3]) and not np.any(one_by_one[3])
+    for b in range(2):
+        assert _batched_rows(*batched[:3], b) == _batched_rows(*one_by_one[:3], b) == _reference(R[b], c, pbc, 6.0)
+
+
+@pytest.mark.parametrize("device, build", _builds())
+def test_vmap_over_the_per_type_cutoffs(device, build):
+    r, c, pbc = GEOMETRIES["small"]
+    types = _types(len(r))
+    with _device(device):
+        R, C = jnp.asarray(r), jnp.asarray(c)
+        cutoffs = jnp.stack([jnp.asarray(TYPE_CUTOFFS), jnp.asarray(TYPE_CUTOFFS) - 1])
+        out = jax.vmap(lambda m: build(R, C, 6.0, pbc, 96, types=types, cutoffs=m))(cutoffs)
+        for b in range(2):
+            alone = build(R, C, 6.0, pbc, 96, types=types, cutoffs=cutoffs[b])
+            assert _batched_rows(*out[:3], b) == _rows(*alone[:3]) != []
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradient_through_a_batched_build(device):
+    r, c, pbc = GEOMETRIES["small"]
+
+    def energy(R):
+        idx, shift, count, _ = xla.neighbour_matrix_batched(R, jnp.asarray(c), 6.0, pbc, 96)
+        D = jax.vmap(lambda x, j: x[j])(R, idx) - R[:, :, None] + shift @ jnp.asarray(c)
+        mask = jnp.arange(96) < count[..., None]
+        r2 = jnp.where(mask, (D**2).sum(-1), 1.0)
+        return jnp.where(mask, jnp.exp(-r2), 0.0).sum()
+
+    with _device(device):
+        g = np.asarray(jax.jit(jax.grad(energy))(jnp.asarray(r)[None]))
+    assert np.all(np.isfinite(g)) and np.any(g)

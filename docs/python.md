@@ -210,12 +210,16 @@ idx, shift, count, status = xla.neighbour_matrix_batched(positions, cells, 6.0,
 The search is brute force over the images within the cutoff, O(n^2) per
 structure: right for small cells, wrong for large ones (use the cell-list
 builds). Positions need not lie in the cell, and a cell may be smaller than the
-cutoff. `pbc` is a 3-tuple for all or a `[B, 3]` boolean array; `types` is `[B, N]`.
+cutoff. `pbc` is a 3-tuple for all, or `[B, 3]`; `types` is `[B, N]`.
 `status` is per structure, `(overflow, invalid)`: one bad structure (non-finite
 positions, a degenerate cell) gets no neighbours and leaves the others built.
 
 `jax.vmap` of `neighbour_matrix` or `neighbour_matrix_planned` calls the batched
-build, so a vmapped single-structure program gets it without changes. On an
+build for structures of up to 1000 atoms (`xla.VMAP_BATCHED_MAX_ATOMS`), so a vmapped
+single-structure program gets it without changes. Larger ones are built one after
+the other with cell lists. The batched build cannot raise for one structure, so the
+vmapped `neighbour_matrix` returns `overflow + 2` for invalid input: check that it
+is 0, not that it is not 1. On an
 RTX 4000 Ada a batch of 1024 64-atom Si cells (cutoff 6 Å) builds in 4 ms
 (3.9 µs a cell), and 1024 2-atom primitive cells in 0.09 ms.
 

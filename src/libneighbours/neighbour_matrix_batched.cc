@@ -44,12 +44,12 @@ void batched_host(index_t B, index_t N, const std::int32_t *n_atoms, const T *po
             clipped = w > K;
         }
         if (clipped) {
-#pragma omp atomic write
-            status[2 * b] = 1;
+#pragma omp atomic                                           /* OpenMP 2.0, for MSVC: no `write` */
+            status[2 * b] |= 1;
         }
         if (invalid) {
-#pragma omp atomic write
-            status[2 * b + 1] = 1;
+#pragma omp atomic
+            status[2 * b + 1] |= 1;
         }
     }
     /* an invalid structure has no neighbours at all, not a partial list */

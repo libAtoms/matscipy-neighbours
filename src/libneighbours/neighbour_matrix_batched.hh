@@ -29,7 +29,7 @@
  * [B, N, K], shift [B, N, K, 3] (r[j] - r[i] + shift @ cell is the pair
  * vector), count [B, N] (the true count, which may exceed K; 0 on padding rows),
  * status [B, 2] per structure: (some row clipped at K, invalid input: a
- * non-finite position, a degenerate cell, a type out of range, or a per-type
+ * position that is not finite or over 2^29 cells away along a periodic axis, a degenerate cell, a type out of range, or a per-type
  * cutoff above `cutoff`; that structure's counts are then 0). Slots past
  * min(count, K) are unspecified. A pair is a neighbour when |d| < cutoff (and
  * < its per-type cutoff), as the cell-list builds decide; row order is by j, then
@@ -90,20 +90,30 @@ MATSCIPY_HD inline void batched_load(const T *pos, index_t a, real_t *r) {
     for (int k = 0; k < 3; k++) r[k] = static_cast<real_t>(pos[3 * a + k]);
 }
 
-/* r wrapped into the cell along its periodic axes: r' = r - w @ cell. */
-MATSCIPY_HD inline void batched_wrap(const BatchedCell &g, int pbc_mask, const real_t *r, real_t *rw,
+/* Atoms further than this many cells away along a periodic axis are invalid: the shifts are int32,
+   and a float too large for index_t would make the image loops below endless on a GPU. */
+constexpr real_t MAX_BATCHED_WRAP = 536870912.0;   /* 2^29 */
+
+/* r wrapped into the cell along its periodic axes: r' = r - w @ cell. False if r is not finite or
+   too far away. */
+MATSCIPY_HD inline bool batched_wrap(const BatchedCell &g, int pbc_mask, const real_t *r, real_t *rw,
                                      index_t *w) {
+    if (!is_finite(r[0]) || !is_finite(r[1]) || !is_finite(r[2])) return false;
     for (int k = 0; k < 3; k++) {
+        w[k] = 0;
+        if (!(pbc_mask >> k & 1)) continue;
         const real_t f = g.inv[3 * k] * r[0] + g.inv[3 * k + 1] * r[1] + g.inv[3 * k + 2] * r[2];
-        w[k] = (pbc_mask >> k & 1) ? static_cast<index_t>(floor(f)) : 0;
+        if (!(fabs(f) < MAX_BATCHED_WRAP)) return false;
+        w[k] = static_cast<index_t>(floor(f));
     }
     for (int m = 0; m < 3; m++)
         rw[m] = r[m] - w[0] * g.cell[m] - w[1] * g.cell[3 + m] - w[2] * g.cell[6 + m];
+    return true;
 }
 
 /* The neighbours of atom i of one structure (n live atoms): writes the first K
    to idx_row [K] and shift_row [3 K], returns the true count. `invalid` is set
-   for a non-finite position of i, a type out of range or a per-type cutoff
+   for a non-finite or too distant position of i, a type out of range or a per-type cutoff
    above `cutoff` (other atoms' bad positions are flagged by their own rows and
    their pairs skipped). pt: the per-type cutoff matrix [m^2] (not squared, the
    positions' dtype), or null. */
@@ -116,7 +126,7 @@ MATSCIPY_HD inline index_t batched_row(const BatchedCell &g, int pbc_mask, const
     real_t ri[3], rwi[3];
     index_t wi[3];
     batched_load(pos, i, ri);
-    if (!is_finite(ri[0]) || !is_finite(ri[1]) || !is_finite(ri[2])) {
+    if (!batched_wrap(g, pbc_mask, ri, rwi, wi)) {
         invalid = true;
         return 0;
     }
@@ -125,16 +135,14 @@ MATSCIPY_HD inline index_t batched_row(const BatchedCell &g, int pbc_mask, const
         invalid = true;
         return 0;
     }
-    batched_wrap(g, pbc_mask, ri, rwi, wi);
     index_t w = 0;
     for (index_t j = 0; j < n; j++) {
         real_t rj[3], rwj[3];
         index_t wj[3];
         batched_load(pos, j, rj);
-        if (!is_finite(rj[0]) || !is_finite(rj[1]) || !is_finite(rj[2])) continue;
+        if (!batched_wrap(g, pbc_mask, rj, rwj, wj)) continue;
         const index_t tj = types ? types[j] : 0;
         if (types && (tj < 0 || tj >= m)) continue;
-        batched_wrap(g, pbc_mask, rj, rwj, wj);
         real_t cut_ij = cutoff_sq;
         if (pt) {
             const real_t c = static_cast<real_t>(pt[ti * m + tj]);
