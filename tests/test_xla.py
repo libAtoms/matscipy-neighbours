@@ -141,9 +141,9 @@ def test_planned_build_flags_on_the_device():
     count, status = g(jnp.asarray(r), jnp.zeros((3, 3)))
     assert np.asarray(status)[1] == 1                                                   # degenerate cell
     P = xla.plan(len(r), c, 5.0, pbc, 96, ncutoffs=2)
-    h = jax.jit(lambda R, C: xla.neighbour_matrix_planned(R, C, 5.0, pbc, 96, P, types=_types(len(r)),
-                                                          cutoffs=TYPE_CUTOFFS)[3])
-    assert np.asarray(h(jnp.asarray(r), jnp.asarray(c)))[1] == 1                         # cutoff above the grid's
+    h = jax.jit(lambda R, C, cutoffs: xla.neighbour_matrix_planned(R, C, 5.0, pbc, 96, P, types=_types(len(r)),
+                                                                   cutoffs=cutoffs)[3])
+    assert np.asarray(h(jnp.asarray(r), jnp.asarray(c), TYPE_CUTOFFS))[1] == 1           # cutoff above the grid's
 
 
 @pytest.mark.skipif(not PLANNED, reason="no CUDA device, or no planned build")
@@ -166,3 +166,89 @@ def test_planned_build_inside_a_conditional_in_a_loop():
     out = loop(build(R0))
     R_last = np.asarray(R0 + 0.2 * jax.random.normal(jax.random.fold_in(key, 19), R0.shape))
     assert _rows(*out) == _reference(R_last, c, pbc, 6.0)
+
+
+# ------------------------------------------------------------------ inputs
+def _device(device):
+    return jax.default_device(jax.devices("gpu" if device == "cuda" else "cpu")[0])
+
+
+def _builds():
+    """(device, build) for every single-structure build; build(R, C, cutoff, pbc, K, **per_type)."""
+    out = [(d, xla.neighbour_matrix) for d in DEVICES]
+    if PLANNED:
+        def planned(R, C, cutoff, pbc, K, types=None, cutoffs=None):
+            r, c = GEOMETRIES["small"][:2]
+            P = xla.plan(len(r), c, 7.0, pbc, K, ncutoffs=0 if types is None else 2, dtype=R.dtype)
+            return xla.neighbour_matrix_planned(R, C, cutoff, pbc, K, P, types=types, cutoffs=cutoffs)
+        out.append(("cuda", planned))
+    return out
+
+
+@pytest.mark.parametrize("device, build", _builds())
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("cutoff", [None, 6.3])
+@pytest.mark.parametrize("asarray", [np.asarray, jnp.asarray])
+def test_per_type_cutoffs_that_round_up_in_float32(device, build, dtype, cutoff, asarray):
+    """float32(6.3) > 6.3: rounding must not make the largest cutoff exceed `cutoff`."""
+    r, c, pbc = GEOMETRIES["small"]
+    types, cutoffs = _types(len(r)), np.array([[6.3, 5.4], [5.4, 4.5]])
+    with _device(device):
+        R, C = jnp.asarray(r, dtype), jnp.asarray(c, dtype)
+        idx, shift, count, status = build(R, C, cutoff, pbc, 128, types=types, cutoffs=asarray(cutoffs))
+    assert not np.any(status)
+    cut = {(a + 1, b + 1): float(np.asarray(cutoffs, dtype)[a, b]) for a in range(2) for b in range(2)}
+    i, j, S = neighbour_list("ijS", positions=np.asarray(R, float), cell=np.asarray(C, float), pbc=pbc,
+                             cutoff=cut, numbers=types + 1)
+    assert len(i) > 0
+    assert _rows(idx, shift, count) == sorted(zip(i.tolist(), j.tolist(), map(tuple, S.tolist())))
+
+
+@pytest.mark.parametrize("device, build", _builds())
+def test_cutoff_below_a_per_type_cutoff_is_refused(device, build):
+    """It would silently drop the pairs between the two."""
+    r, c, pbc = GEOMETRIES["small"]
+    with _device(device), pytest.raises(ValueError, match="smaller than the largest"):
+        build(jnp.asarray(r), jnp.asarray(c), 5.0, pbc, 96, types=_types(len(r)), cutoffs=TYPE_CUTOFFS)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_traced_cutoff_below_a_per_type_cutoff_is_refused(device):
+    r, c, pbc = GEOMETRIES["small"]
+    f = jax.jit(lambda cutoffs: xla.neighbour_matrix(r, c, 5.0, pbc, 96, types=_types(len(r)),
+                                                     cutoffs=cutoffs)[2])
+    with _device(device), pytest.raises(Exception, match="per-type cutoff is above"):
+        jax.block_until_ready(f(jnp.asarray(TYPE_CUTOFFS)))
+
+
+@pytest.mark.parametrize("device, build", _builds())
+@pytest.mark.parametrize("per_type", [False, True])
+def test_gradient_of_an_energy_that_builds_its_list(device, build, per_type):
+    r, c, pbc = GEOMETRIES["small"]
+    kw = dict(types=_types(len(r)), cutoffs=jnp.asarray(TYPE_CUTOFFS)) if per_type else {}
+
+    def energy(R, C, neighbours=None):
+        idx, shift, count = neighbours or build(R, C, 6.0, pbc, 96, **kw)[:3]
+        D = R[idx] - R[:, None] + shift @ C
+        mask = jnp.arange(96) < count[:, None]
+        r2 = jnp.where(mask, (D**2).sum(-1), 1.0)
+        return jnp.where(mask, jnp.exp(-r2), 0.0).sum()
+
+    with _device(device):
+        R, C = jnp.asarray(r), jnp.asarray(c)
+        fixed = build(R, C, 6.0, pbc, 96, **kw)[:3]
+        inside = jax.jit(jax.grad(energy, argnums=(0, 1)))(R, C)
+        outside = jax.grad(energy, argnums=(0, 1))(R, C, fixed)
+    for a, b in zip(inside, outside):
+        assert np.any(np.asarray(b))
+        np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_no_atoms(device, dtype):
+    with _device(device):
+        idx, shift, count, overflow = xla.neighbour_matrix(
+            jnp.zeros((0, 3), dtype), 5 * jnp.eye(3, dtype=dtype), 6.0, (True,) * 3, 8)
+        assert idx.shape == (0, 8) and shift.shape == (0, 8, 3) and count.shape == (0,)
+        assert int(overflow) == 0

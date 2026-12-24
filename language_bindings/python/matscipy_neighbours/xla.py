@@ -9,7 +9,8 @@ leaving the device.
 positions [n, 3] and cell [3, 3] (rows: lattice vectors) are float32 or float64
 arrays (the search itself runs in float64); cutoff, pbc and max_neighbours are
 static.  Per-type cutoffs: `types` [n] (int) and `cutoffs` [m, m] (symmetric,
-not squared); `cutoff` is then their largest unless given.  Returns int32 idx
+not squared); `cutoff` is then their largest unless given, and must not be below it.
+Returns int32 idx
 [n, K], shift [n, K, 3] (cell shifts S: periodic images of any order, so the
 cell may be smaller than the cutoff), count [n] (the true count, which may
 exceed K) and overflow [] (1: some row was clipped; build again with a larger
@@ -40,9 +41,12 @@ _LIB = {}
 def _register():
     """Load the handler library and register its targets: the platforms it serves."""
     import jax
-    here = pathlib.Path(__file__).parent
+    from .neighbours import _ext
+    # next to this file when installed, next to the extension in a CMake build tree
+    folders = (pathlib.Path(__file__).parent, pathlib.Path(_ext.__file__).parent)
     lib_path = os.environ.get("MATSCIPY_NEIGHBOURS_XLA_LIB") or next(
-        (str(p) for p in here.glob("_matscipy_neighbours_xla*.so")), None)
+        (str(p) for d in folders for p in sorted(d.glob("_matscipy_neighbours_xla*"))
+         if p.suffix in (".so", ".dylib", ".dll")), None)
     if lib_path is None:
         raise ImportError("matscipy-neighbours was built without the XLA FFI library "
                           "(_matscipy_neighbours_xla); rebuild with -DJAX_FFI_INCLUDE_DIR=...")
@@ -71,23 +75,30 @@ def _pbc(pbc):
 
 def _inputs(positions, cell, cutoff, types, cutoffs):
     """(positions, cell, types, cutoffs, cutoff) as the handlers take them: one float
-    dtype, int32 types, and empty per-type inputs for a global cutoff."""
+    dtype, int32 types, and empty per-type inputs for a global cutoff. The outputs are
+    integers, so nothing is differentiated through the build (stop_gradient)."""
+    import jax
     import jax.numpy as jnp
     positions = jnp.asarray(positions)
     dt = positions.dtype if positions.dtype in (jnp.float32, jnp.float64) else jnp.float64
-    positions, cell = positions.astype(dt), jnp.asarray(cell, dt)
+    positions, cell = jax.lax.stop_gradient((positions.astype(dt), jnp.asarray(cell, dt)))
     if (types is None) != (cutoffs is None):
         raise ValueError("per-type cutoffs need both `types` and `cutoffs`")
     if types is None:
         if cutoff is None:
             raise ValueError("give `cutoff`, or `types` and `cutoffs`")
         return positions, cell, jnp.zeros((0,), jnp.int32), jnp.zeros((0, 0), dt), float(cutoff)
-    cutoffs_np = np.asarray(cutoffs, float) if not hasattr(cutoffs, "aval") else None
+    # compare in the handlers' dtype: float32(6.3) > 6.3
+    largest = None if isinstance(cutoffs, jax.core.Tracer) else float(np.asarray(cutoffs, dt).max())
     if cutoff is None:
-        if cutoffs_np is None:
+        if largest is None:
             raise ValueError("traced `cutoffs`: give `cutoff` (the largest), which sizes the grid")
-        cutoff = float(cutoffs_np.max())
-    return positions, cell, jnp.asarray(types, jnp.int32), jnp.asarray(cutoffs, dt), float(cutoff)
+        cutoff = largest
+    cutoff = max(float(cutoff), float(np.asarray(cutoff, dt)))
+    if largest is not None and not largest <= cutoff:
+        raise ValueError(f"`cutoff` ({cutoff}) is smaller than the largest of `cutoffs` ({largest})")
+    cutoffs = jax.lax.stop_gradient(jnp.asarray(cutoffs, dt))
+    return positions, cell, jnp.asarray(types, jnp.int32), cutoffs, cutoff
 
 
 def neighbour_matrix(positions, cell, cutoff, pbc, max_neighbours, types=None, cutoffs=None):
@@ -134,8 +145,8 @@ def neighbour_matrix_planned(positions, cell, cutoff, pbc, max_neighbours, plan,
     from `plan(...)` with the same n_atoms, cutoff, pbc, max_neighbours, number of
     types and dtype.  Returns idx, shift, count and status [2] = (overflow,
     invalid): non-finite positions, a degenerate cell, a type out of range or a
-    per-type cutoff above `cutoff` set invalid (counts are then 0), where the
-    regular build raises."""
+    traced per-type cutoff above `cutoff` set invalid (counts are then 0), where
+    the regular build raises."""
     import jax
     import jax.numpy as jnp
     _register()
