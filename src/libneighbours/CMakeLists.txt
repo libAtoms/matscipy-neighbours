@@ -4,6 +4,7 @@
 
 add_library(neighbours STATIC
     error.cc
+    parallel.cc
     tools.cc
     memory_space.cc
     cell_list.cc

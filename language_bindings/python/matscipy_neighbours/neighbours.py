@@ -6,15 +6,35 @@ cutoff, numbers)``) matches the one matscipy's ``_matscipy`` backend exposes, so
 the two are interchangeable.
 """
 
+import os
+
 import numpy as np
 
-# The compiled extension. When this package and the extension are installed
-# side by side the relative import wins; the fallback covers the in-tree test
-# layout where the .so sits at the top of the build directory.
+# GNU OpenMP threads spin for a while after each parallel region before they
+# sleep. With several processes each running a team (test runners, worker
+# pools) the spinning threads take the cores from the working ones, and a
+# search runs tens of times slower than serially. A short spin keeps a single
+# process as fast and the oversubscribed case close to serial. libgomp reads
+# the setting once, when it is loaded with the extension, so it is set only for
+# the import: a runtime loaded later (e.g. PyTorch's) does not see it, and an
+# OpenMP runtime that is already loaded keeps its own. A user's own
+# OMP_WAIT_POLICY or GOMP_SPINCOUNT always wins.
+_SPIN_SETTINGS = ("OMP_WAIT_POLICY", "GOMP_SPINCOUNT")
+_DEFAULT_SPINCOUNT = "1000"
+_set_spincount = not any(name in os.environ for name in _SPIN_SETTINGS)
+if _set_spincount:
+    os.environ["GOMP_SPINCOUNT"] = _DEFAULT_SPINCOUNT
 try:
-    from . import _matscipy_neighbours as _ext
-except ImportError:  # pragma: no cover - exercised only outside an install
-    import _matscipy_neighbours as _ext
+    # The compiled extension. When this package and the extension are
+    # installed side by side the relative import wins; the fallback covers the
+    # in-tree test layout where the .so sits at the top of the build directory.
+    try:
+        from . import _matscipy_neighbours as _ext
+    except ImportError:  # pragma: no cover - exercised only outside an install
+        import _matscipy_neighbours as _ext
+finally:
+    if _set_spincount:
+        os.environ.pop("GOMP_SPINCOUNT", None)
 
 try:
     from ase.data import atomic_numbers as _atomic_numbers
