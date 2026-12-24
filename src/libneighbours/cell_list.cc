@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <numeric>
 
+#include "parallel.hh"
 #include "tools.hh"
 
 namespace matscipy {
@@ -32,7 +33,7 @@ void folded_coords(const index_t *raw_cell, const bool *pbc, index_t nat,
                    std::vector<index_t> &cc) {
     cc.resize(3 * nat);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(nat))
 #endif
     for (index_t a = 0; a < nat; a++) {
         cc[3 * a + 0] = fold(raw_cell[3 * a + 0], n1, pbc[0]);
@@ -50,7 +51,7 @@ void build_dense(const std::vector<index_t> &cc, index_t nat, index_t n1,
 
     std::vector<index_t> lin(nat);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(nat))
 #endif
     for (index_t a = 0; a < nat; a++) {
         lin[a] = cc[3 * a] + n1 * (cc[3 * a + 1] + n2 * cc[3 * a + 2]);
@@ -58,7 +59,7 @@ void build_dense(const std::vector<index_t> &cc, index_t nat, index_t n1,
 
     /* Histogram of atoms per cell. */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(nat))
 #endif
     for (index_t a = 0; a < nat; a++) {
 #ifdef _OPENMP
@@ -84,7 +85,7 @@ void build_dense(const std::vector<index_t> &cc, index_t nat, index_t n1,
            contiguous run. */
         std::vector<std::uint64_t> key(nat);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(nat))
 #endif
         for (index_t a = 0; a < nat; a++) {
             key[a] = morton3(cc[3 * a], cc[3 * a + 1], cc[3 * a + 2]);

@@ -31,6 +31,26 @@ project adheres to [Semantic Versioning](https://semver.org/).
   device-only CUDA build. `tests/test_xla.py` checks every path against
   `neighbour_list`.
 
+## [1.1.1] - 2026-12-20
+
+### Core
+
+- **Fix:** a process forked after the library had run a parallel region (e.g.
+  `multiprocessing` with the `fork` start method, PyTorch `DataLoader` workers
+  on Linux) hung in its first search, waiting for GNU OpenMP's thread pool,
+  whose threads `fork()` does not copy. Such a process now runs every search
+  serially.
+- Host loops over fewer than 512 atoms run serially instead of in an OpenMP
+  team, which is no faster there and oversubscribes the cores when several
+  processes search at once. `MATSCIPY_NEIGHBOURS_MIN_PARALLEL` sets the
+  threshold. Results are identical either way.
+- The Python package loads its GNU OpenMP runtime with `GOMP_SPINCOUNT=1000`
+  unless `OMP_WAIT_POLICY` or `GOMP_SPINCOUNT` is set. With the default spin,
+  four processes searching 864 atoms at once on four cores took 126 ms per
+  search instead of 2.6 ms serially; they now take about 2.8 ms, and a single
+  process is as fast as before. The variable is set only for the import, so
+  other libraries never see it.
+
 ## [1.1.0] - 2026-10-06
 
 ### Core
@@ -246,5 +266,6 @@ Python-free C++ core, an optional GPU backend and zero-copy array interop.
   references, benchmarks) and a Lennard-Jones Langevin example in C++, NumPy,
   JAX and Warp.
 
+[1.1.1]: https://github.com/libAtoms/matscipy-neighbours/releases/tag/1.1.1
 [1.1.0]: https://github.com/libAtoms/matscipy-neighbours/releases/tag/1.1.0
 [1.0.0]: https://github.com/libAtoms/matscipy-neighbours/releases/tag/1.0.0

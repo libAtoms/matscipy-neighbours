@@ -16,6 +16,7 @@
 #include <cstdint>
 
 #include "error.hh"
+#include "parallel.hh"
 
 namespace matscipy {
 
@@ -42,7 +43,7 @@ error_t segment_sum(index_t n, const index_t *seed, index_t nrows, index_t d,
         prev = s;
     }
 
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(n))
     for (index_t a = 0; a < n; a++) {
         const index_t begin = seed[a] < 0 ? 0 : seed[a];
         const index_t end = seed[a + 1] < 0 ? 0 : seed[a + 1];
