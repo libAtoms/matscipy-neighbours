@@ -8,13 +8,12 @@ This adapts matscipy-neighbours' native DLPack device cell list to ASE's
 via DLPack**, with no host round-trip per step.
 
 GPU-only (CUDA/HIP).  The Verlet-skin **update check** (:meth:`needs_rebuild`
-and the build-time reference snapshot) runs entirely in the native C++/CUDA
-kernels -- no CuPy.  CuPy is still used only by :meth:`build_device` to return
-the edge arrays as CuPy arrays and for the padded mask; a torch/JAX consumer
-that only drives the update loop never imports it.  The host-resident path is
-unchanged and lives in ``matscipy_neighbours._ase_plugin.neighbor_list``;
-routing a GPU model through that host path costs a host round-trip every rebuild
--- residency requires *this* device capability.
+and the build-time reference snapshot) is native and needs no CuPy.  CuPy is
+used only by :meth:`build_device`, to hold and pad the edge arrays.  The
+host-resident path is unchanged and lives in
+``matscipy_neighbours._ase_plugin.neighbor_list``; routing a GPU model through
+that host path costs a host round-trip every rebuild -- residency requires
+*this* device capability.
 
 ``differentiable`` is ``False``: the kernel emits ``D`` numerically, not inside
 an autograd graph.  Autograd consumers should request only ``i, j, S`` and
@@ -22,34 +21,27 @@ recompute ``D`` themselves.
 
 Implementation notes
 --------------------
-* The :meth:`needs_rebuild` reduction (max squared displacement vs the cached
-  build-time positions) is the native ``_ext.needs_rebuild`` kernel: a CUB/
-  hipCUB transform-then-``DeviceReduce::Max`` over per-atom squared displacement
-  plus an on-device threshold against ``skin**2``, returning a 1-element uint8
-  device DLPack scalar.  No value is read back to the host (residency
-  preserved).  The reference positions are snapshotted on the device by
-  ``_ext.clone_device`` into a reusable handle.
-* The **padded** path (``max_capacity`` given) wraps ``neighbour_matrix``'s
-  dense ``(idx, dist, count)`` output and surfaces the overflow flag instead of
-  raising, so a compiled consumer can reallocate rather than crash.  The dense
-  format carries no cell shifts, so the canonical COO ``get("i"/"j"/"S"/"D")``
-  contract is guaranteed on the **tight** path only; the padded result exposes
-  ``get("idx"/"dist"/"count")`` plus :meth:`mask`.  (COO-vs-dense is a flagged
-  design fork.)
-* The **padded** path (``max_capacity`` given) wraps ``neighbour_matrix``'s
-  dense ``(idx, dist, count)`` output and surfaces the overflow flag instead of
-  raising, so a compiled consumer can reallocate rather than crash.  The dense
-  format carries no cell shifts, so the canonical COO ``get("i"/"j"/"S"/"D")``
-  contract is guaranteed on the **tight** path only; the padded result exposes
-  ``get("idx"/"dist"/"count")`` plus :meth:`mask`.  (COO-vs-dense is a flagged
-  design fork.)
+* With ``max_capacity`` the edge arrays are the tight ones, copied into arrays
+  of exactly ``max_capacity`` rows, so their shape is stable across rebuilds.
+  Too many edges set ``did_overflow`` instead of raising, so that a compiled
+  consumer can reallocate.  Padding rows are zero and masked.
+* The build checks its input itself: a non-finite position or a degenerate cell
+  raises ``ValueError``, so ``invalid_input`` is always ``False``, as the
+  protocol allows.
+* The dense layout (a row of neighbours per atom) is not part of the protocol;
+  see :func:`matscipy_neighbours.neighbour_matrix` and
+  :mod:`matscipy_neighbours.xla`.
 """
 from __future__ import annotations
 
 import numpy as np
 
-from . import neighbours as _nb
-from .neighbours import _DLPACK_CPU, _DLPACK_CUDA, _ext, neighbour_list
+from .neighbours import (
+    _DLPACK_CPU, _DLPACK_CUDA, DLPackTensor, _dlpack_device, _ext,
+    neighbour_list,
+)
+
+_DLPACK_CUDA_MANAGED = 13
 
 
 def _cupy():
@@ -76,23 +68,20 @@ def _to_host(x):
 class MatscipyDeviceResult:
     """On-device neighbour data; satisfies ``DeviceNeighborResult``.
 
-    Arrays are CuPy device arrays (DLPack-exporting).  A returned view aliases
-    backend buffers and is only valid until the next ``build_device``.
+    Arrays are CuPy device arrays (DLPack-exporting).  Treat them as valid only
+    until the next ``build_device``, as the protocol says.
     """
 
-    def __init__(self, arrays, *, padded, did_overflow, n_edges, mask=None):
+    invalid_input = False  # the build raises instead
+
+    def __init__(self, arrays, *, n_edges, did_overflow=False, mask=None):
         self._arrays = arrays          # name -> device array (DLPack-exporting)
-        self._padded = bool(padded)
-        self._did_overflow = did_overflow
         self._n_edges = n_edges
+        self._did_overflow = did_overflow
         self._mask = mask
 
     @property
     def n_edges(self):
-        # Logical edge count; an int per the protocol.  For the dense path this
-        # is a device->host reduction of the per-atom counts, evaluated lazily.
-        if not isinstance(self._n_edges, int):
-            self._n_edges = int(self._n_edges)
         return self._n_edges
 
     @property
@@ -101,29 +90,21 @@ class MatscipyDeviceResult:
 
     @property
     def padded(self):
-        return self._padded
+        return self._mask is not None
 
     def get(self, quantity):
-        """Return one quantity as a DLPack-exporting device array (keyed by NAME).
-
-        Tight path: ``"i"``, ``"j"``, ``"S"``, ``"D"`` (whichever were built).
-        Padded path: ``"idx"``, ``"dist"``, ``"count"`` (the dense layout has no
-        shifts, so COO ``"S"`` is unavailable -- use the tight path for COO).
-        """
+        """Return one quantity as a DLPack-exporting device array (keyed by
+        NAME): ``"i"``, ``"j"``, ``"S"``, ``"D"`` or ``"d"``, if requested."""
         try:
             return self._arrays[quantity]
         except KeyError:
-            available = ', '.join(sorted(self._arrays)) or '(none)'
+            available = ', '.join(sorted(self._arrays))
             raise KeyError(
-                f'quantity {quantity!r} not available on this result; '
-                f'have {available}. '
-                + ('The padded (max_capacity) path exposes the dense '
-                   'idx/dist/count layout, which has no cell shifts; request '
-                   'the tight path (max_capacity=None) for COO i/j/S/D.'
-                   if self._padded else
-                   'It was not among the requested quantities.')) from None
+                f'quantity {quantity!r} was not among the requested '
+                f'quantities; have {available}.') from None
 
     def mask(self):
+        """Boolean ``(max_capacity,)`` array marking edges, or None if tight."""
         return self._mask
 
 
@@ -138,86 +119,92 @@ class MatscipyDeviceNeighborList:
                 'matscipy-neighbours was built without a GPU backend '
                 '(-DENABLE_CUDA=ON / -DENABLE_HIP=ON); the device capability '
                 'is unavailable.')
-        self._device_type = int(getattr(_ext, '_device_type', _DLPACK_CUDA))
-        self._device_id = int(device_id)
+        self._device = (int(getattr(_ext, '_device_type', _DLPACK_CUDA)),
+                        int(device_id))
         self._ref = None  # cached build-time positions (device), for needs_rebuild
 
     @property
     def device(self):
-        return (self._device_type, self._device_id)
+        return self._device
+
+    def _check_device(self, positions):
+        found = _dlpack_device(positions)
+        if found is not None and found[0] == _DLPACK_CUDA_MANAGED:
+            found = (_DLPACK_CUDA, found[1])
+        if found != self._device:
+            raise ValueError(
+                f'positions are on DLPack device {found}, but this backend '
+                f'operates on {self._device}.')
 
     def build_device(self, positions, cell, pbc, cutoff, quantities='ijS', *,
                      self_interaction=False, max_capacity=None, stream=None):
+        """Build the list on the device (see ``DeviceNeighborList``).
+
+        Raises ``ValueError`` if the input is invalid.  ``needs_rebuild`` then
+        has no reference, and neither has it after an overflow.
+        """
+        self._ref = None
         if self_interaction:
             raise NotImplementedError(
                 'the matscipy-neighbours backend does not support '
                 'self_interaction=True')
-        cp = _cupy()
-        pos = cp.from_dlpack(positions)           # device array (zero-copy view)
-        self._device_id = int(pos.device.id)
-        # Snapshot build-time positions on the device for needs_rebuild, via the
-        # native C++ kernel (a reusable, opaque handle -- not a one-shot DLPack
-        # capsule -- since the consumer may overwrite its positions in place each
-        # step). No CuPy copy.
-        self._ref = _ext.clone_device(pos)
-        cell_h = _to_host(cell)
-        pbc_t = tuple(bool(b) for b in pbc)
-
-        if max_capacity is None:
-            return self._build_tight(pos, cell_h, pbc_t, cutoff, quantities, cp)
-        return self._build_padded(pos, cell_h, pbc_t, cutoff, max_capacity, cp)
-
-    def _build_tight(self, pos, cell_h, pbc_t, cutoff, quantities, cp):
-        invalid = set(quantities) - set('ijdDS')
-        if invalid or not quantities:
+        if isinstance(cutoff, dict) or np.ndim(cutoff) == 2:
+            raise NotImplementedError(
+                'a cutoff per pair of elements needs the atomic numbers, which '
+                'the device protocol does not pass; use the largest cutoff.')
+        if not quantities or set(quantities) - set('ijdDS'):
             raise ValueError(
                 f'quantities must be a non-empty subset of "ijdDS"; '
                 f'got {quantities!r}.')
-        outs = neighbour_list(quantities, positions=pos, cell=cell_h,
-                              pbc=pbc_t, cutoff=cutoff, array_namespace=cp)
+        if max_capacity is not None and max_capacity < 0:
+            raise ValueError('max_capacity must not be negative.')
+        self._check_device(positions)
+        cp = _cupy()
+        # A zero-copy view. The capsule of a one-shot producer can be consumed
+        # only once, so everything below uses this view.
+        pos = cp.from_dlpack(positions)
+
+        outs = neighbour_list(quantities, positions=pos, cell=_to_host(cell),
+                              pbc=tuple(bool(b) for b in pbc), cutoff=cutoff,
+                              array_namespace=cp)
         if len(quantities) == 1:
             outs = (outs,)
         # Keyed by NAME regardless of the order neighbour_list returned them.
-        arrays = {name: arr for name, arr in zip(quantities, outs)}
-        n_edges = int(arrays[quantities[0]].shape[0])
-        return MatscipyDeviceResult(arrays, padded=False, did_overflow=False,
-                                    n_edges=n_edges)
+        result = self._result(dict(zip(quantities, outs)), max_capacity, cp)
+        if not result.did_overflow:
+            # Snapshot the positions in a reusable, opaque handle: the consumer
+            # may overwrite its positions in place each step.
+            self._ref = _ext.clone_device(pos)
+        return result
 
-    def _build_padded(self, pos, cell_h, pbc_t, cutoff, max_capacity, cp):
-        # Reproduce neighbour_matrix's body but surface the overflow flag rather
-        # than raising, so a compiled consumer can reallocate (JAX-MD style).
-        nat = int(pos.shape[0])
-        co, ce, inv, pb, nums = _nb._host_metadata(
-            cell_h, pbc_t, None, None, nat, positions=None)
-        rc, nums = _nb._resolve_cutoff(cutoff, nums)
-        host_pos = np.empty((0, 3), dtype=float)
-        idx_cap, dist_cap, count_cap, overflow = _ext.neighbour_matrix_dlpack(
-            co, ce, inv, pb, host_pos, rc, int(max_capacity), nums,
-            1, pos, self._device_id)
-        out_dev = (self._device_type, self._device_id)
-        idx, dist, count = (
-            cp.from_dlpack(_nb.DLPackTensor(c, out_dev))
-            for c in (idx_cap, dist_cap, count_cap))
-        # Boolean (max_capacity,) per-row-flattened mask of valid entries.
-        col = cp.arange(int(max_capacity))
-        mask = col[None, :] < count[:, None]
-        arrays = {'idx': idx, 'dist': dist, 'count': count}
-        return MatscipyDeviceResult(
-            arrays, padded=True, did_overflow=bool(overflow),
-            n_edges=count.sum(), mask=mask)
+    @staticmethod
+    def _result(arrays, max_capacity, cp):
+        n = int(next(iter(arrays.values())).shape[0])
+        if max_capacity is None:
+            return MatscipyDeviceResult(arrays, n_edges=n)
+        capacity = int(max_capacity)
+        kept = min(n, capacity)
+        padded = {}
+        for name, array in arrays.items():
+            padded[name] = cp.zeros((capacity, *array.shape[1:]), array.dtype)
+            padded[name][:kept] = array[:kept]
+        return MatscipyDeviceResult(padded, n_edges=kept,
+                                    did_overflow=n > capacity,
+                                    mask=cp.arange(capacity) < kept)
 
     def needs_rebuild(self, positions, *, skin, stream=None):
-        """On-device flag: 1 iff max squared displacement > skin**2.
+        """On-device flag: 1 iff an atom moved by more than ``skin`` since the
+        last build, or its displacement is not finite.
 
-        Runs the native ``_ext.needs_rebuild`` kernel (CUB/hipCUB max-reduction
-        of per-atom squared displacement vs the cached reference, thresholded on
-        device); returns a 1-element uint8 device DLPack tensor.  Nothing is read
-        back to the host -- residency is preserved.  An eager consumer syncs this
+        Returns a 1-element uint8 device DLPack tensor.  No value is read back
+        to the host -- residency is preserved.  An eager consumer syncs this
         scalar at a single documented point (``NeighborListBuilder.update_device``
         -> ``bool(...)``, served by :meth:`DLPackTensor.__bool__`); a compiled
         consumer adopts it with ``from_dlpack`` and branches in-graph.
         """
         if self._ref is None:
-            raise RuntimeError('call build_device(...) before needs_rebuild(...)')
+            raise RuntimeError(
+                'needs_rebuild(...) needs a successful build_device(...) first')
+        self._check_device(positions)
         cap = _ext.needs_rebuild(positions, self._ref, float(skin))
-        return _nb.DLPackTensor(cap, (self._device_type, self._device_id))
+        return DLPackTensor(cap, self._device)

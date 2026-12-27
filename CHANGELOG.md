@@ -40,6 +40,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - EXPERIMENTAL `xla.neighbour_matrix_batched`, and `jax.vmap` of
   `neighbour_matrix` / `neighbour_matrix_planned` routed to it (`custom_vmap`),
   so a batch is one build rather than one per structure.
+- EXPERIMENTAL `matscipy_neighbours._ase_plugin.device_neighbor_list()`: a
+  backend for ASE's proposed device neighbour-list protocol (ASE !4163). It
+  builds `i`, `j`, `S`, `D` on the GPU, tight or padded to a fixed number of
+  edges, and tests on the GPU whether an atom has left the Verlet skin.
+- `DLPackTensor.item()` and `bool()` read a tensor with one element. `bool()` of
+  a longer one raises `ValueError`; it was always true.
 
 ## [1.1.1] - 2026-12-20
 

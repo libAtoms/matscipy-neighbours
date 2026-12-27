@@ -558,3 +558,36 @@ TEST(DevicePrimitives, RadixSortPairs) {
     for (index_t i = 0; i < n; i++)
         ASSERT_EQ(h_vals.data()[i], n - 1 - i) << "value mispaired at " << i;
 }
+
+TEST(DevicePrimitives, NeedsRebuild) {
+    if (!gpu_device_present()) GTEST_SKIP() << "no GPU device";
+    const index_t nat = 1000; /* several blocks */
+    const double skin = 0.5;
+    Array<real_t> h(3 * nat);
+    for (index_t k = 0; k < 3 * nat; k++) h.data()[k] = 0.01 * k;
+    Array<real_t, DeviceSpace> d(3 * nat);
+    deep_copy(d, h);
+    const auto ref = device_clone_positions(d.data(), 3 * nat);
+
+    const auto flag = [&](index_t k, real_t shift) {
+        const real_t old = h.data()[k];
+        h.data()[k] += shift;
+        deep_copy(d, h); /* also shows that `ref` is a copy */
+        h.data()[k] = old;
+        const auto out = device_needs_rebuild(d.data(), ref.data(), nat, skin);
+        std::uint8_t v = 2;
+        device_copy_to_host(&v, out.data(), 1);
+        return static_cast<int>(v);
+    };
+    EXPECT_EQ(flag(0, 0.0), 0);
+    for (const index_t k : {index_t{0}, 3 * nat / 2, 3 * nat - 1}) {
+        EXPECT_EQ(flag(k, 0.49), 0) << k;
+        EXPECT_EQ(flag(k, -0.51), 1) << k;
+        EXPECT_EQ(flag(k, std::nan("")), 1) << k;
+        EXPECT_EQ(flag(k, HUGE_VAL), 1) << k;
+    }
+    const auto none = device_needs_rebuild(d.data(), ref.data(), 0, skin);
+    std::uint8_t v = 2;
+    device_copy_to_host(&v, none.data(), 1);
+    EXPECT_EQ(v, 0);
+}

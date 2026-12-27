@@ -23,10 +23,7 @@
 
 #if defined(MATSCIPY_ENABLE_CUDA)
 #include <cub/device/device_radix_sort.cuh>
-#include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
-#include <cub/iterator/counting_input_iterator.cuh>
-#include <cub/iterator/transform_input_iterator.cuh>
 namespace gpuprim = cub;
 #elif defined(MATSCIPY_ENABLE_HIP)
 #include <hipcub/hipcub.hpp>
@@ -101,74 +98,53 @@ void device_sort_pairs(std::uint64_t *d_keys, index_t *d_values, index_t n) {
 
 namespace {
 
-/* Per-atom squared displacement ||cur_i - ref_i||^2, evaluated on host+device so
-   the CUB transform iterator can call it on the device. Positions are row-major
-   (n, 3), so atom i occupies [3i, 3i+3). */
-struct SqDispOp {
-    const real_t *cur;
-    const real_t *ref;
-    MATSCIPY_HD real_t operator()(index_t i) const {
-        const real_t dx = cur[3 * i + 0] - ref[3 * i + 0];
-        const real_t dy = cur[3 * i + 1] - ref[3 * i + 1];
-        const real_t dz = cur[3 * i + 2] - ref[3 * i + 2];
-        return dx * dx + dy * dy + dz * dz;
-    }
-};
+/* Sets the flag if atom i moved by more than the skin. Written so that a
+   non-finite displacement sets it too. Threads only ever write 1, so their race
+   is benign. */
+__global__ void k_needs_rebuild(const real_t *cur, const real_t *ref, index_t nat,
+                                real_t skinsq, std::uint8_t *flag) {
+    const index_t i = blockIdx.x * static_cast<index_t>(blockDim.x) + threadIdx.x;
+    if (i >= nat) return;
+    const real_t dx = cur[3 * i + 0] - ref[3 * i + 0];
+    const real_t dy = cur[3 * i + 1] - ref[3 * i + 1];
+    const real_t dz = cur[3 * i + 2] - ref[3 * i + 2];
+    if (!(dx * dx + dy * dy + dz * dz <= skinsq)) *flag = 1;
+}
 
 }  // namespace
 
-/* One thread: threshold the reduced max against skin^2, writing the uint8 flag.
-   Keeps the comparison on the device so no value is read back to the host. */
-__global__ void device_skin_threshold_k(const real_t *d_maxsq, real_t skinsq,
-                                        std::uint8_t *d_out) {
-    *d_out = (*d_maxsq > skinsq) ? std::uint8_t{1} : std::uint8_t{0};
-}
-
-Array<real_t, DeviceSpace> device_clone_positions(const real_t *d_src,
-                                                   index_t n3) {
-    const std::size_t n = n3 > 0 ? static_cast<std::size_t>(n3) : 0;
-    Array<real_t, DeviceSpace> out(n);
-    if (n > 0)
-        GPU_CHECK(gpuMemcpy(out.data(), d_src, n * sizeof(real_t),
+Array<real_t, DeviceSpace> device_clone_positions(const real_t *d_src, index_t n3,
+                                                  int device_id) {
+    DeviceGuard guard(device_id);
+    Array<real_t, DeviceSpace> out(n3 > 0 ? static_cast<std::size_t>(n3) : 0);
+    if (n3 > 0) {
+        GPU_CHECK(gpuMemcpy(out.data(), d_src, n3 * sizeof(real_t),
                             gpuMemcpyDeviceToDevice));
+        GPU_CHECK(gpuDeviceSynchronize());
+    }
     return out;
 }
 
 Array<std::uint8_t, DeviceSpace> device_needs_rebuild(const real_t *d_cur,
                                                       const real_t *d_ref,
-                                                      index_t nat, real_t skin) {
+                                                      index_t nat, real_t skin,
+                                                      int device_id) {
+    constexpr int BLOCK = 256;
+    DeviceGuard guard(device_id);
     Array<std::uint8_t, DeviceSpace> out(1);
-    if (nat <= 0) {
-        GPU_CHECK(gpuMemset(out.data(), 0, sizeof(std::uint8_t)));
-        return out;
+    GPU_CHECK(gpuMemset(out.data(), 0, sizeof(std::uint8_t)));
+    if (nat > 0) {
+        GPU_LAUNCH(k_needs_rebuild, static_cast<int>((nat + BLOCK - 1) / BLOCK),
+                   BLOCK, d_cur, d_ref, nat, skin * skin, out.data());
     }
-
-    /* max over atoms of the squared displacement, via a transform-then-reduce so
-       no per-atom temporary array is materialised. */
-    Array<real_t, DeviceSpace> maxsq(1);
-    gpuprim::CountingInputIterator<index_t> counting(0);
-    SqDispOp op{d_cur, d_ref};
-    gpuprim::TransformInputIterator<real_t, SqDispOp,
-                                    gpuprim::CountingInputIterator<index_t>>
-        disp(counting, op);
-
-    void *d_temp = nullptr;
-    std::size_t temp_bytes = 0;
-    GPU_CHECK(gpuprim::DeviceReduce::Max(d_temp, temp_bytes, disp, maxsq.data(),
-                                         nat));
-    GPU_CHECK(gpuMalloc(&d_temp, temp_bytes));
-    GPU_CHECK(gpuprim::DeviceReduce::Max(d_temp, temp_bytes, disp, maxsq.data(),
-                                         nat));
-    GPU_CHECK(gpuFree(d_temp));
-
-    GPU_LAUNCH(device_skin_threshold_k, 1, 1, maxsq.data(), skin * skin,
-               out.data());
-    GPU_CHECK(gpuGetLastError());
+    GPU_CHECK(gpuDeviceSynchronize());
     return out;
 }
 
-void device_copy_to_host(void *h_dst, const void *d_src, std::size_t nbytes) {
+void device_copy_to_host(void *h_dst, const void *d_src, std::size_t nbytes,
+                         int device_id) {
     if (nbytes == 0) return;
+    DeviceGuard guard(device_id);
     GPU_CHECK(gpuMemcpy(h_dst, d_src, nbytes, gpuMemcpyDeviceToHost));
 }
 

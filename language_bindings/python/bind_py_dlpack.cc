@@ -723,6 +723,134 @@ PyObject *segment_sum_dlpack_impl(PyObject *, PyObject *args) {
     return NULL;
 }
 
+/* ------------------------------------------------ device update check (skin) */
+
+/* Snapshot (n, 3) float64 device positions into an opaque, reusable device
+   reference capsule (the Verlet-skin reference). */
+PyObject *clone_device_impl(PyObject *, PyObject *args) {
+#if !(defined(MATSCIPY_ENABLE_CUDA) || defined(MATSCIPY_ENABLE_HIP))
+    (void)args;
+    return no_gpu_backend();
+#else
+    PyObject *py_in;
+    if (!PyArg_ParseTuple(args, "O", &py_in)) return NULL;
+    ImportedDLPack imp;
+    if (import_positions_dlpack(py_in, &imp) != 0) return NULL;
+    const index_t nat = static_cast<index_t>(imp.nat);
+    std::unique_ptr<DeviceRef> ref(new DeviceRef{
+        device_clone_positions(imp.data, 3 * nat, imp.device_id), nat,
+        imp.device_id});
+    PyObject *cap =
+        PyCapsule_New(ref.get(), "matscipy_device_ref", deviceref_destructor);
+    if (cap) ref.release();
+    return cap;
+#endif
+}
+
+/* On-device Verlet rebuild test against a reference capsule from clone_device().
+   Returns a 1-element uint8 device DLPack capsule (1 iff a rebuild is needed);
+   no value is read back to the host. */
+PyObject *needs_rebuild_impl(PyObject *, PyObject *args) {
+#if !(defined(MATSCIPY_ENABLE_CUDA) || defined(MATSCIPY_ENABLE_HIP))
+    (void)args;
+    return no_gpu_backend();
+#else
+    PyObject *py_cur, *py_ref;
+    double skin;
+    if (!PyArg_ParseTuple(args, "OOd", &py_cur, &py_ref, &skin)) return NULL;
+    if (!(skin >= 0.0)) {
+        PyErr_SetString(PyExc_ValueError, "skin must not be negative");
+        return NULL;
+    }
+    if (!PyCapsule_IsValid(py_ref, "matscipy_device_ref")) {
+        PyErr_SetString(PyExc_TypeError,
+                        "ref must be a device-reference capsule from "
+                        "clone_device()");
+        return NULL;
+    }
+    const auto *ref = static_cast<const DeviceRef *>(
+        PyCapsule_GetPointer(py_ref, "matscipy_device_ref"));
+    ImportedDLPack cur;
+    if (import_positions_dlpack(py_cur, &cur) != 0) return NULL;
+    if (static_cast<index_t>(cur.nat) != ref->nat) {
+        PyErr_SetString(PyExc_ValueError,
+                        "positions and reference have different atom counts");
+        return NULL;
+    }
+    if (cur.device_id != ref->device_id) {
+        PyErr_SetString(PyExc_ValueError,
+                        "positions and reference are on different devices");
+        return NULL;
+    }
+    Array<std::uint8_t, DeviceSpace> out =
+        device_needs_rebuild(cur.data, ref->arr.data(), ref->nat,
+                             static_cast<real_t>(skin), cur.device_id);
+    return device_capsule(std::move(out), 1, 1, 1, kDLUInt, 8, cur.device_id);
+#endif
+}
+
+/* Read a 1-element DLPack scalar (host or device) to a Python number, for the
+   eager device-flag -> bool sync. Does NOT consume the producer's capsule. */
+PyObject *dlpack_item_impl(PyObject *, PyObject *args) {
+    PyObject *obj;
+    if (!PyArg_ParseTuple(args, "O", &obj)) return NULL;
+    /* Only read below: the capsule keeps its "dltensor" name, so the producer
+       keeps ownership and it can still be consumed (or freed) later. */
+    PyRef cap(PyObject_CallMethod(obj, "__dlpack__", NULL));
+    if (!cap) return NULL;
+    if (!PyCapsule_IsValid(cap.get(), "dltensor")) {
+        PyErr_SetString(PyExc_TypeError,
+                        "object did not yield an unversioned DLPack capsule");
+        return NULL;
+    }
+    const DLTensor &t = static_cast<DLManagedTensor *>(
+                            PyCapsule_GetPointer(cap.get(), "dltensor"))
+                            ->dl_tensor;
+    for (int k = 0; k < t.ndim; k++) {
+        if (t.shape[k] != 1) {
+            PyErr_SetString(PyExc_ValueError,
+                            "only a tensor with one element can be converted to "
+                            "a Python scalar");
+            return NULL;
+        }
+    }
+    const int code = t.dtype.code, bits = t.dtype.bits;
+    const bool is_int = code == kDLInt || code == kDLUInt || code == kDLBool;
+    if (t.dtype.lanes != 1 ||
+        !((code == kDLFloat && (bits == 32 || bits == 64)) ||
+          (is_int && (bits == 8 || bits == 16 || bits == 32 || bits == 64)))) {
+        PyErr_SetString(PyExc_TypeError, "unsupported scalar type");
+        return NULL;
+    }
+    const void *src = static_cast<const char *>(t.data) + t.byte_offset;
+    unsigned char buf[8] = {0};
+    if (t.device.device_type == kDLCPU) {
+        std::memcpy(buf, src, bits / 8);
+    } else {
+        if (!check_device_access(static_cast<int>(t.device.device_type),
+                                 "scalars"))
+            return NULL;
+#if defined(MATSCIPY_ENABLE_CUDA) || defined(MATSCIPY_ENABLE_HIP)
+        device_copy_to_host(buf, src, bits / 8, t.device.device_id);
+#endif
+    }
+    const auto as = [&buf](auto zero) {
+        std::memcpy(&zero, buf, sizeof(zero));
+        return zero;
+    };
+    if (code == kDLFloat)
+        return PyFloat_FromDouble(bits == 32 ? as(float{}) : as(double{}));
+    if (code == kDLInt)
+        return PyLong_FromLongLong(bits == 8    ? as(std::int8_t{})
+                                   : bits == 16 ? as(std::int16_t{})
+                                   : bits == 32 ? as(std::int32_t{})
+                                                : as(std::int64_t{}));
+    return PyLong_FromUnsignedLongLong(bits == 8    ? as(std::uint8_t{})
+                                       : bits == 16 ? as(std::uint16_t{})
+                                       : bits == 32 ? as(std::uint32_t{})
+                                                    : as(std::uint64_t{}));
+}
+
 /* Return the GPU memory cached by the library's allocator to the driver
    (no-op without a GPU backend). */
 PyObject *empty_gpu_cache_impl(PyObject *, PyObject *) {
@@ -760,140 +888,14 @@ PyObject *py_empty_gpu_cache(PyObject *self, PyObject *args) {
     return guarded(empty_gpu_cache_impl, self, args);
 }
 
-/* Snapshot (n, 3) float64 device positions into an opaque, reusable device
-   reference capsule (the Verlet-skin reference). */
 PyObject *py_clone_device(PyObject *self, PyObject *args) {
-#if !(defined(MATSCIPY_ENABLE_CUDA) || defined(MATSCIPY_ENABLE_HIP))
-    (void)self;
-    (void)args;
-    PyErr_SetString(PyExc_RuntimeError,
-                    "clone_device requires a GPU backend (-DENABLE_CUDA=ON).");
-    return NULL;
-#else
-    (void)self;
-    PyObject *py_in;
-    if (!PyArg_ParseTuple(args, "O", &py_in)) return NULL;
-    ImportedDLPack imp;
-    if (import_positions_dlpack(py_in, &imp) != 0) return NULL;
-    const index_t nat = static_cast<index_t>(imp.nat);
-    auto *ref = new DeviceRef{device_clone_positions(imp.data, 3 * nat), nat,
-                             imp.device_id};
-    imp.release();
-    PyObject *cap =
-        PyCapsule_New(ref, "matscipy_device_ref", deviceref_destructor);
-    if (!cap) delete ref;
-    return cap;
-#endif
+    return guarded(clone_device_impl, self, args);
 }
 
-/* On-device Verlet rebuild test against a reference capsule from clone_device().
-   Returns a 1-element uint8 device DLPack capsule (1 iff a rebuild is needed);
-   nothing is read back to the host. */
 PyObject *py_needs_rebuild(PyObject *self, PyObject *args) {
-#if !(defined(MATSCIPY_ENABLE_CUDA) || defined(MATSCIPY_ENABLE_HIP))
-    (void)self;
-    (void)args;
-    PyErr_SetString(PyExc_RuntimeError,
-                    "needs_rebuild requires a GPU backend (-DENABLE_CUDA=ON).");
-    return NULL;
-#else
-    (void)self;
-    PyObject *py_cur, *py_ref;
-    double skin;
-    if (!PyArg_ParseTuple(args, "OOd", &py_cur, &py_ref, &skin)) return NULL;
-    auto *ref =
-        static_cast<DeviceRef *>(PyCapsule_GetPointer(py_ref, "matscipy_device_ref"));
-    if (!ref) {
-        PyErr_SetString(PyExc_TypeError,
-                        "ref must be a device-reference capsule from "
-                        "clone_device()");
-        return NULL;
-    }
-    ImportedDLPack cur;
-    if (import_positions_dlpack(py_cur, &cur) != 0) return NULL;
-    if (static_cast<index_t>(cur.nat) != ref->nat) {
-        cur.release();
-        PyErr_SetString(PyExc_ValueError,
-                        "positions and reference have different atom counts");
-        return NULL;
-    }
-    const index_t nat = static_cast<index_t>(cur.nat);
-    const int dev_id = cur.device_id;
-    Array<std::uint8_t, DeviceSpace> out = device_needs_rebuild(
-        cur.data, ref->arr.data(), nat, static_cast<real_t>(skin));
-    cur.release();
-    return device_capsule(std::move(out), 1, 1, 1, kDLUInt, 8, dev_id);
-#endif
+    return guarded(needs_rebuild_impl, self, args);
 }
 
-/* Read a 1-element DLPack scalar (host or device) to a Python number, for the
-   eager device-flag -> bool sync. Does NOT consume the producer's capsule. */
 PyObject *py_dlpack_item(PyObject *self, PyObject *args) {
-    (void)self;
-    PyObject *obj;
-    if (!PyArg_ParseTuple(args, "O", &obj)) return NULL;
-    PyObject *cap = PyObject_CallMethod(obj, "__dlpack__", NULL);
-    if (!cap) return NULL;
-    if (!PyCapsule_IsValid(cap, "dltensor")) {
-        PyErr_SetString(PyExc_TypeError,
-                        "object did not yield an unversioned DLPack capsule");
-        Py_DECREF(cap);
-        return NULL;
-    }
-    auto *mt =
-        static_cast<DLManagedTensor *>(PyCapsule_GetPointer(cap, "dltensor"));
-    if (!mt) {
-        Py_DECREF(cap);
-        return NULL;
-    }
-    const DLTensor &t = mt->dl_tensor;
-    const void *src =
-        static_cast<const char *>(t.data) + t.byte_offset;
-    const int dev = static_cast<int>(t.device.device_type);
-    const uint8_t code = t.dtype.code;
-    const uint8_t bits = t.dtype.bits;
-    const std::size_t nbytes = bits / 8u;
-    unsigned char buf[8] = {0};
-    if (nbytes == 0 || nbytes > sizeof(buf)) {
-        PyErr_SetString(PyExc_TypeError, "unsupported scalar width");
-        Py_DECREF(cap);
-        return NULL;
-    }
-    if (dev == kDLCPU) {
-        std::memcpy(buf, src, nbytes);
-    } else {
-#if defined(MATSCIPY_ENABLE_CUDA) || defined(MATSCIPY_ENABLE_HIP)
-        device_copy_to_host(buf, src, nbytes);
-#else
-        PyErr_SetString(PyExc_RuntimeError,
-                        "device scalar but this build has no GPU backend");
-        Py_DECREF(cap);
-        return NULL;
-#endif
-    }
-    /* Read the pointer only; leave the capsule named "dltensor" so the producer
-       keeps ownership and can still be consumed (or freed) later. */
-    Py_DECREF(cap);
-
-    if (code == kDLFloat) {
-        double v = (bits == 32) ? static_cast<double>(
-                                      *reinterpret_cast<float *>(buf))
-                                : *reinterpret_cast<double *>(buf);
-        return PyFloat_FromDouble(v);
-    }
-    if (code == kDLInt) {
-        long long v = 0;
-        if (bits == 8) v = *reinterpret_cast<std::int8_t *>(buf);
-        else if (bits == 16) v = *reinterpret_cast<std::int16_t *>(buf);
-        else if (bits == 32) v = *reinterpret_cast<std::int32_t *>(buf);
-        else v = *reinterpret_cast<std::int64_t *>(buf);
-        return PyLong_FromLongLong(v);
-    }
-    /* kDLUInt or kDLBool */
-    unsigned long long v = 0;
-    if (bits == 8) v = *reinterpret_cast<std::uint8_t *>(buf);
-    else if (bits == 16) v = *reinterpret_cast<std::uint16_t *>(buf);
-    else if (bits == 32) v = *reinterpret_cast<std::uint32_t *>(buf);
-    else v = *reinterpret_cast<std::uint64_t *>(buf);
-    return PyLong_FromUnsignedLongLong(v);
+    return guarded(dlpack_item_impl, self, args);
 }
