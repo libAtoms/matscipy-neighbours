@@ -137,8 +137,12 @@ class MatscipyDeviceNeighborList:
                 f'operates on {self._device}.')
 
     def build_device(self, positions, cell, pbc, cutoff, quantities='ijS', *,
-                     self_interaction=False, max_capacity=None, stream=None):
+                     numbers=None, self_interaction=False, max_capacity=None, stream=None):
         """Build the list on the device (see ``DeviceNeighborList``).
+
+        ``numbers`` are the atomic numbers, on the host. They are needed for a
+        cutoff per pair of elements: a dict, or a matrix as in
+        :func:`matscipy_neighbours.neighbour_list`.
 
         Raises ``ValueError`` if the input is invalid.  ``needs_rebuild`` then
         has no reference, and neither has it after an overflow.
@@ -148,10 +152,10 @@ class MatscipyDeviceNeighborList:
             raise NotImplementedError(
                 'the matscipy-neighbours backend does not support '
                 'self_interaction=True')
-        if isinstance(cutoff, dict) or np.ndim(cutoff) == 2:
-            raise NotImplementedError(
-                'a cutoff per pair of elements needs the atomic numbers, which '
-                'the device protocol does not pass; use the largest cutoff.')
+        if ((isinstance(cutoff, dict) or np.ndim(cutoff) == 2)
+                and numbers is None):
+            raise ValueError(
+                'a cutoff per pair of elements needs the atomic numbers.')
         if not quantities or set(quantities) - set('ijdDS'):
             raise ValueError(
                 f'quantities must be a non-empty subset of "ijdDS"; '
@@ -166,7 +170,7 @@ class MatscipyDeviceNeighborList:
 
         outs = neighbour_list(quantities, positions=pos, cell=_to_host(cell),
                               pbc=tuple(bool(b) for b in pbc), cutoff=cutoff,
-                              array_namespace=cp)
+                              numbers=numbers, array_namespace=cp)
         if len(quantities) == 1:
             outs = (outs,)
         # Keyed by NAME regardless of the order neighbour_list returned them.

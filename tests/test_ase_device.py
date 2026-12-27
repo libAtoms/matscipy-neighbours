@@ -109,6 +109,35 @@ def test_capacity_is_the_number_of_edges(device, system):
         backend.needs_rebuild(r, skin=0.3)
 
 
+PAIR_CUTOFF = {(29, 29): 0.9, (29, 47): 1.3, (47, 47): 1.6}
+
+
+def _pair_reference(system, numbers, cutoff):
+    """Pairs within the cutoff of their elements, from a list for all pairs."""
+    positions, cell, pbc = system
+    i, j, S, d = neighbour_list("ijSd", positions=positions, cell=cell, pbc=pbc,
+                                cutoff=max(cutoff.values()))
+    limit = {**cutoff, **{(b, a): c for (a, b), c in cutoff.items()}}
+    keep = d < [limit[pair] for pair in zip(numbers[i], numbers[j])]
+    return _rows(i[keep], j[keep], S[keep], d[keep])
+
+
+def _pairs(result, host):
+    i, j, S, d = (host(result.get(q)) for q in "ijSd")
+    return _rows(i, j, S, d)
+
+
+def test_cutoff_per_pair_of_elements(device, system):
+    positions, cell, pbc = system
+    numbers = np.where(np.arange(len(positions)) % 3, 29, 47)
+    result = device_neighbor_list().build_device(
+        device.xp.asarray(positions), cell, pbc, PAIR_CUTOFF, "ijSd",
+        numbers=numbers)
+    for a, b in zip(_pairs(result, device.host),
+                    _pair_reference(system, numbers, PAIR_CUTOFF)):
+        np.testing.assert_allclose(a, b, atol=1e-12)
+
+
 def test_needs_rebuild(device, system):
     positions, cell, pbc = system
     xp = device.xp
@@ -143,8 +172,8 @@ def test_invalid_input_raises(device, system):
         backend.build_device(xp.asarray(bad), cell, pbc, CUTOFF)
     with pytest.raises(RuntimeError, match="successful build_device"):
         backend.needs_rebuild(r, skin=0.3)
-    for cutoff in ({("Si", "Si"): 2.0}, np.ones((2, 2))):
-        with pytest.raises(NotImplementedError, match="atomic numbers"):
+    for cutoff in ({(14, 14): 2.0}, np.ones((2, 2))):
+        with pytest.raises(ValueError, match="needs the atomic numbers"):
             backend.build_device(r, cell, pbc, cutoff)
     with pytest.raises(ValueError, match="subset"):
         backend.build_device(r, cell, pbc, CUTOFF, "ijq")
@@ -186,6 +215,29 @@ def test_builder_of_ase(device, system):
     r[0] = np.nan
     with pytest.raises(ValueError):
         builder.update_device(r, *args, max_capacity=20000)
+
+
+def test_builder_of_ase_with_pair_cutoff(device, system):
+    neighborlist = pytest.importorskip("ase.neighborlist")
+    pytest.importorskip("ase._4.plugins.neighborlist_device")
+    import inspect
+    builder = neighborlist.NeighborListBuilder
+    if "numbers" not in inspect.signature(builder.update_device).parameters:
+        pytest.skip("this ASE has an older version of the protocol")
+    positions, cell, pbc = system
+    numbers = np.where(np.arange(len(positions)) % 3, 29, 47)
+    skin = 0.1
+    builder = builder(PAIR_CUTOFF, skin=skin, neighbor_list=device_neighbor_list(),
+                      quantities="ijSd")
+    padded = {pair: c + 2 * skin for pair, c in PAIR_CUTOFF.items()}
+    r = device.xp.asarray(positions)
+    for _ in range(2):
+        assert builder.update_device(r, cell, pbc, numbers=numbers)
+        for a, b in zip(_pairs(builder.device_result(), device.host),
+                        _pair_reference(system, numbers, padded)):
+            np.testing.assert_allclose(a, b, atol=1e-12)
+        assert not builder.update_device(r, cell, pbc, numbers=numbers)
+        numbers = numbers[::-1].copy()
 
 
 @pytest.mark.parametrize("dtype", ["f4", "f8", "i1", "i2", "i4", "i8", "u1",
