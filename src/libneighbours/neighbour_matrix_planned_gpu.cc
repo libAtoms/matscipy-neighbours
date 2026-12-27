@@ -123,15 +123,17 @@ __global__ void k_geometry(const real_t *cell, index_t n1, index_t n2, index_t n
     g->nz = static_cast<index_t>(ceil(cutoff * n3 / (volume / nrm(nrm3))));
 }
 
-/* Raw cell index per atom; a non-finite position, or a type out of range, is
-   invalid (the atom is parked in cell 0 so later indexing stays in range). */
-__global__ void k_cell_index(const Geometry *g, const real_t *r, const std::int32_t *types,
+/* Raw cell index per atom; a non-finite or too distant position (its shift would
+   not fit in int32), or a type out of range, is invalid (the atom is parked in cell 0
+   so later indexing stays in range). */
+__global__ void k_cell_index(const Geometry *g, const real_t *r, int pbc_mask, const std::int32_t *types,
                              index_t ncutoffs, index_t n1, index_t n2, index_t n3, index_t nat,
                              index_t *raw, std::int32_t *status) {
     index_t a = blockIdx.x * blockDim.x + threadIdx.x;
     if (a >= nat) return;
     const bool bad_type = types && (types[a] < 0 || types[a] >= ncutoffs);
-    if (!is_finite(r[3 * a]) || !is_finite(r[3 * a + 1]) || !is_finite(r[3 * a + 2]) || bad_type) {
+    if (!is_finite(r[3 * a]) || !is_finite(r[3 * a + 1]) || !is_finite(r[3 * a + 2]) || bad_type ||
+        too_far_away(g->inv, pbc_mask, &r[3 * a])) {
         status[1] = 1;
         raw[3 * a] = raw[3 * a + 1] = raw[3 * a + 2] = 0;
         return;
@@ -347,8 +349,8 @@ error_t neighbour_matrix_gpu_planned(const NeighbourMatrixPlan &p, const void *d
 
     /* 1. geometry from the current cell; raw cell index per atom */
     k_geometry<<<1, 1, 0, s>>>(cell, p.n1, p.n2, p.n3, p.cutoff, g, status);
-    k_cell_index<<<g_at, BLOCK, 0, s>>>(g, r, p.ncutoffs > 0 ? d_types : nullptr, p.ncutoffs, p.n1,
-                                        p.n2, p.n3, n, raw, status);
+    k_cell_index<<<g_at, BLOCK, 0, s>>>(g, r, pb0 | pb1 << 1 | pb2 << 2, p.ncutoffs > 0 ? d_types : nullptr,
+                                        p.ncutoffs, p.n1, p.n2, p.n3, n, raw, status);
 
     /* 2. the cell list: dense histogram or hashed table, scan, scatter */
     std::size_t temp = p.temp_bytes;

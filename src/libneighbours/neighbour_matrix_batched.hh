@@ -90,12 +90,9 @@ MATSCIPY_HD inline void batched_load(const T *pos, index_t a, real_t *r) {
     for (int k = 0; k < 3; k++) r[k] = static_cast<real_t>(pos[3 * a + k]);
 }
 
-/* Atoms further than this many cells away along a periodic axis are invalid: the shifts are int32,
-   and a float too large for index_t would make the image loops below endless on a GPU. */
-constexpr real_t MAX_BATCHED_WRAP = 536870912.0;   /* 2^29 */
-
 /* r wrapped into the cell along its periodic axes: r' = r - w @ cell. False if r is not finite or
-   too far away. */
+   too far away (MAX_CELL_OFFSET: a larger float would also make the image loops below endless on
+   a GPU). */
 MATSCIPY_HD inline bool batched_wrap(const BatchedCell &g, int pbc_mask, const real_t *r, real_t *rw,
                                      index_t *w) {
     if (!is_finite(r[0]) || !is_finite(r[1]) || !is_finite(r[2])) return false;
@@ -103,7 +100,7 @@ MATSCIPY_HD inline bool batched_wrap(const BatchedCell &g, int pbc_mask, const r
         w[k] = 0;
         if (!(pbc_mask >> k & 1)) continue;
         const real_t f = g.inv[3 * k] * r[0] + g.inv[3 * k + 1] * r[1] + g.inv[3 * k + 2] * r[2];
-        if (!(fabs(f) < MAX_BATCHED_WRAP)) return false;
+        if (!(fabs(f) < MAX_CELL_OFFSET)) return false;
         w[k] = static_cast<index_t>(floor(f));
     }
     for (int m = 0; m < 3; m++)

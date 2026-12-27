@@ -178,7 +178,8 @@ def neighbour_matrix_planned(positions, cell, cutoff, pbc, max_neighbours, plan,
     so under jit a rebuild inside `lax.cond` needs no host round trip.  `plan`
     from `plan(...)` with the same n_atoms, cutoff, pbc, max_neighbours, number of
     types and dtype.  Returns idx, shift, count and status [2] = (overflow,
-    invalid): non-finite positions, a degenerate cell, a type out of range or a
+    invalid): non-finite positions, an atom 2^29 cells away or more along a
+    periodic axis (its int32 shift would not fit), a degenerate cell, a type out of range or a
     traced per-type cutoff above `cutoff` set invalid (counts are then 0), where
     the regular build raises."""
     import jax

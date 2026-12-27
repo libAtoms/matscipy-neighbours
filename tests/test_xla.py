@@ -331,6 +331,28 @@ def test_traced_cutoff_below_a_per_type_cutoff_is_refused(device):
 
 
 @pytest.mark.parametrize("device, build", _builds())
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_distant_atom_is_refused_by_single_builds(device, build, dtype):
+    """Its cell shift would not fit in int32, and would be wrong without notice."""
+    r, c, _ = GEOMETRIES["small"]
+    C = jnp.asarray(c, dtype)
+    with _device(device):
+        for cells, ok in [(2.0**20, True), (2.0**33, False), (1e25, False)]:
+            R = jnp.asarray(r, dtype).at[5].add(jnp.asarray(cells * c[2], dtype))
+            if ok or build is not xla.neighbour_matrix:
+                _, _, count, status = build(R, C, 6.0, (True, True, True), 96)
+                assert np.asarray(status).tolist() in ([0, 0], 0) if ok else np.asarray(status)[1] == 1
+                assert np.asarray(count).any() == ok
+            else:
+                with pytest.raises(Exception, match="cells away"):
+                    jax.block_until_ready(build(R, C, 6.0, (True, True, True), 96))
+        R = jnp.asarray(r, dtype).at[5].add(jnp.asarray(2.0**33 * c[2], dtype))        # no shift along z
+        idx, shift, count, status = build(R, C, 6.0, (True, True, False), 96)
+    assert not np.asarray(status).any()
+    assert np.asarray(count)[5] == 0 and np.asarray(count).any()
+
+
+@pytest.mark.parametrize("device, build", _builds())
 @pytest.mark.parametrize("per_type", [False, True])
 def test_gradient_of_an_energy_that_builds_its_list(device, build, per_type):
     r, c, pbc = GEOMETRIES["small"]

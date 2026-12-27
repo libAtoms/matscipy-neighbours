@@ -73,6 +73,20 @@ MATSCIPY_HD inline index_t scaled_coord_to_cell(real_t x) {
     return static_cast<index_t>(std::floor(x));
 }
 
+/* Atoms this many cells away or more along a periodic axis are invalid where cell shifts are
+   int32: a shift, the difference of two such offsets, would not fit. */
+constexpr real_t MAX_CELL_OFFSET = 536870912.0; /* 2^29 */
+
+/* Whether r (cell origin at 0) is that far away along a periodic axis (bit k of pbc_mask), or
+   not finite there. */
+MATSCIPY_HD inline bool too_far_away(const real_t *inv_cell, int pbc_mask, const real_t *r) {
+    real_t s[3];
+    mat_mul_vec(inv_cell, r, s);
+    for (int k = 0; k < 3; k++)
+        if ((pbc_mask >> k & 1) && !(s[k] > -MAX_CELL_OFFSET && s[k] < MAX_CELL_OFFSET)) return true;
+    return false;
+}
+
 /* Map a Cartesian position to (unwrapped) integer cell indices. */
 MATSCIPY_HD inline void position_to_cell_index(const real_t *cell_origin,
                                                const real_t *inv_cell,
