@@ -4,6 +4,50 @@ All notable changes to matscipy-neighbours are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Core
+
+- EXPERIMENTAL planned GPU neighbour matrix (`neighbour_matrix_planned.hh`):
+  `plan_neighbour_matrix` fixes the cell grid, the dense or hashed cell lookup
+  and the workspace on the host from a reference cell;
+  `neighbour_matrix_gpu_planned` enqueues the build on a caller's stream with no
+  host synchronisation, allocation or read-back, reading the current cell from
+  device memory (so it may change between builds) and leaving its flags
+  (overflow, invalid input) on the device. Global or per-type cutoffs, float32
+  or float64 inputs, int32 outputs. Capturable in a CUDA graph, conditional
+  bodies included (kernel nodes only).
+- EXPERIMENTAL batched neighbour matrix (`neighbour_matrix_batched.hh`): the
+  lists of a padded batch of independent small structures in one call
+  (`neighbour_matrix_batched`, OpenMP; `neighbour_matrix_batched_gpu`, three
+  launches on a caller's stream, kernel nodes only). Brute force over the
+  images within the cutoff (only those across planes nearer than the cutoff),
+  any cell and periodicity per structure, global or per-type cutoffs, per-structure
+  status (overflow, invalid).
+- The GPU cell-list build kernels (histogram, scatter, hash table) moved to
+  `cell_list_gpu.hh`, shared by the regular and planned builds.
+- The error state (`has_error`, `error_string`) is per thread, so callers on
+  other threads (XLA runs FFI handlers on its own threads, without the GIL) do
+  not mix messages.
+
+### Python
+
+- EXPERIMENTAL `matscipy_neighbours.xla`: `neighbour_matrix` as an XLA FFI call
+  for JAX, usable inside `jit` on the CPU and CUDA (built when CMake is given
+  `JAX_FFI_INCLUDE_DIR`), and `plan` + `neighbour_matrix_planned`, the
+  device-only CUDA build. An atom too far away for an int32 cell shift (2^29
+  cells along a periodic axis) is invalid input. `tests/test_xla.py` checks every path against
+  `neighbour_list`.
+- EXPERIMENTAL `xla.neighbour_matrix_batched`, and `jax.vmap` of
+  `neighbour_matrix` / `neighbour_matrix_planned` routed to it (`custom_vmap`),
+  so a batch is one build rather than one per structure.
+- EXPERIMENTAL `matscipy_neighbours._ase_plugin.device_neighbor_list()`: a
+  backend for ASE's proposed device neighbour-list protocol (ASE !4163). It
+  builds `i`, `j`, `S`, `D` on the GPU, tight or padded to a fixed number of
+  edges, and tests on the GPU whether an atom has left the Verlet skin.
+- `DLPackTensor.item()` and `bool()` read a tensor with one element. `bool()` of
+  a longer one raises `ValueError`; it was always true.
+
 ## [1.1.1] - 2026-12-20
 
 ### Core

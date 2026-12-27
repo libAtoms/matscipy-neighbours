@@ -94,4 +94,58 @@ void device_sort_pairs(std::uint64_t *d_keys, index_t *d_values, index_t n) {
     }
 }
 
+/* ---------------------------------------------------- Verlet-skin update check */
+
+namespace {
+
+/* Sets the flag if atom i moved by more than the skin. Written so that a
+   non-finite displacement sets it too. Threads only ever write 1, so their race
+   is benign. */
+__global__ void k_needs_rebuild(const real_t *cur, const real_t *ref, index_t nat,
+                                real_t skinsq, std::uint8_t *flag) {
+    const index_t i = blockIdx.x * static_cast<index_t>(blockDim.x) + threadIdx.x;
+    if (i >= nat) return;
+    const real_t dx = cur[3 * i + 0] - ref[3 * i + 0];
+    const real_t dy = cur[3 * i + 1] - ref[3 * i + 1];
+    const real_t dz = cur[3 * i + 2] - ref[3 * i + 2];
+    if (!(dx * dx + dy * dy + dz * dz <= skinsq)) *flag = 1;
+}
+
+}  // namespace
+
+Array<real_t, DeviceSpace> device_clone_positions(const real_t *d_src, index_t n3,
+                                                  int device_id) {
+    DeviceGuard guard(device_id);
+    Array<real_t, DeviceSpace> out(n3 > 0 ? static_cast<std::size_t>(n3) : 0);
+    if (n3 > 0) {
+        GPU_CHECK(gpuMemcpy(out.data(), d_src, n3 * sizeof(real_t),
+                            gpuMemcpyDeviceToDevice));
+        GPU_CHECK(gpuDeviceSynchronize());
+    }
+    return out;
+}
+
+Array<std::uint8_t, DeviceSpace> device_needs_rebuild(const real_t *d_cur,
+                                                      const real_t *d_ref,
+                                                      index_t nat, real_t skin,
+                                                      int device_id) {
+    constexpr int BLOCK = 256;
+    DeviceGuard guard(device_id);
+    Array<std::uint8_t, DeviceSpace> out(1);
+    GPU_CHECK(gpuMemset(out.data(), 0, sizeof(std::uint8_t)));
+    if (nat > 0) {
+        GPU_LAUNCH(k_needs_rebuild, static_cast<int>((nat + BLOCK - 1) / BLOCK),
+                   BLOCK, d_cur, d_ref, nat, skin * skin, out.data());
+    }
+    GPU_CHECK(gpuDeviceSynchronize());
+    return out;
+}
+
+void device_copy_to_host(void *h_dst, const void *d_src, std::size_t nbytes,
+                         int device_id) {
+    if (nbytes == 0) return;
+    DeviceGuard guard(device_id);
+    GPU_CHECK(gpuMemcpy(h_dst, d_src, nbytes, gpuMemcpyDeviceToHost));
+}
+
 }  // namespace matscipy

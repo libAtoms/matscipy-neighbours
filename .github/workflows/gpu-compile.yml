@@ -44,7 +44,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip numpy
+          python -m pip install --upgrade pip numpy jax
           sudo apt-get update -qy
           sudo apt-get install -y ninja-build
 
@@ -61,6 +61,7 @@ jobs:
           -DCMAKE_CUDA_ARCHITECTURES="70;80"
           -DBUILD_TESTING=ON
           -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST
+          -DJAX_FFI_INCLUDE_DIR="$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')"
           -DPython_EXECUTABLE=$(which python)
 
       - name: Build

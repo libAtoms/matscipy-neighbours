@@ -30,6 +30,7 @@ jobs:
       - name: Install Python dependencies
         # jax[cpu] is installed so the DLPack cross-framework test
         # (test_host_jax_namespace) actually runs rather than being skipped.
+        # The XLA FFI library needs its headers (JAX_FFI_INCLUDE_DIR below).
         run: python -m pip install --upgrade pip numpy pytest ase "jax[cpu]"
 
       - name: Configure
@@ -37,6 +38,7 @@ jobs:
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
           -DPython_EXECUTABLE=$(which python)
+          -DJAX_FFI_INCLUDE_DIR="$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')"
 
       - name: Build
         run: cmake --build build --parallel
@@ -67,6 +69,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Debug
           -DENABLE_COVERAGE=ON
           -DPython_EXECUTABLE=$(which python)
+          -DJAX_FFI_INCLUDE_DIR="$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')"
 
       - name: Build
         run: cmake --build build --parallel

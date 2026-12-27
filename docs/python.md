@@ -145,6 +145,84 @@ dist = jnp.where(mask[..., None], dist, 0.0)              # select, don't multip
 r2 = jnp.where(mask, (dist * dist).sum(-1), 1.0)          # masked, jit-friendly
 ```
 
+## JAX inside `jit`: `matscipy_neighbours.xla` (experimental)
+
+`neighbour_matrix` above is called from Python, between jitted steps. The
+`matscipy_neighbours.xla` module registers it as an XLA FFI call instead, so a
+JAX program can build its list *inside* `jit` — under `lax.cond`, in a
+`lax.fori_loop` — on the CPU or a CUDA GPU. It needs the handler library, built
+when CMake is given JAX's FFI headers:
+
+```bash
+pip install . -C cmake.define.JAX_FFI_INCLUDE_DIR="$(python -c 'import jax.ffi; print(jax.ffi.include_dir())')"
+#   add -C cmake.define.ENABLE_CUDA=ON for the CUDA handlers
+```
+
+```python
+from matscipy_neighbours import xla
+
+idx, shift, count, overflow = xla.neighbour_matrix(positions, cell, cutoff=6.0,
+                                                   pbc=(True, True, True), max_neighbours=96)
+mask = jnp.arange(96)[None, :] < count[:, None]
+D = positions[idx] - positions[:, None] + shift @ cell     # differentiable in positions
+```
+
+Positions and cell (rows: lattice vectors) are float32 or float64; the search
+runs in float64. The outputs are int32: `shift` is the cell shift of each slot,
+so cells smaller than the cutoff work, and `D` can be formed from the positions
+being differentiated. `overflow` (a device scalar) is 1 when a row was clipped.
+Per-type cutoffs: pass `types` (int, `[n]`) and `cutoffs` (`[m, m]`, symmetric,
+not squared). `cutoff` is then optional, and an error if it is below their largest.
+
+On CUDA the regular build waits for and reads back from the device several
+times per call (sizes, flags, the cell). `xla.plan` + `xla.neighbour_matrix_planned`
+remove that: the cell grid, the dense or hashed cell lookup and a workspace are
+fixed once on the host from a reference cell, and each build is enqueued on
+XLA's stream with no host synchronisation, allocation or read-back. It is
+declared CUDA-graph compatible, so a rebuild inside `lax.cond` in a jitted MD
+loop stays on the device (no host round trip per step). The cell may change
+between builds (NPT); plan again if it changes a lot. Its flags are a device
+array `status = (overflow, invalid)`: invalid input (non-finite positions, an
+atom 2^29 cells away or more along a periodic axis, a degenerate cell, a type out of range) sets `invalid` where the regular build
+raises.
+
+```python
+plan = xla.plan(len(positions), cell, 6.0, (True, True, True), 96)
+idx, shift, count, status = xla.neighbour_matrix_planned(positions, cell, 6.0,
+                                                         (True, True, True), 96, plan)
+```
+
+### Many small structures at once
+
+Each build above has a fixed cost per call (a cell grid, a scan, launches),
+which dominates for unit cells and small supercells. Evaluating many of them is
+then limited by the list, not the model. `xla.neighbour_matrix_batched` builds
+the lists of a padded batch of independent structures in one call: one CUDA
+launch (or one OpenMP loop) over every row of the batch.
+
+```python
+# positions [B, N, 3] (padded), cells [B, 3, 3], n_atoms [B] live atoms each
+idx, shift, count, status = xla.neighbour_matrix_batched(positions, cells, 6.0,
+                                                         (True, True, True), 96, n_atoms=n_atoms)
+# idx [B, N, K], shift [B, N, K, 3], count [B, N] (0 on padding rows), status [B, 2]
+```
+
+The search is brute force over the images within the cutoff, O(n^2) per
+structure: right for small cells, wrong for large ones (use the cell-list
+builds). Positions need not lie in the cell, and a cell may be smaller than the
+cutoff. `pbc` is a 3-tuple for all, or `[B, 3]`; `types` is `[B, N]`.
+`status` is per structure, `(overflow, invalid)`: one bad structure (non-finite
+positions, a degenerate cell) gets no neighbours and leaves the others built.
+
+`jax.vmap` of `neighbour_matrix` or `neighbour_matrix_planned` calls the batched
+build for structures of up to 1000 atoms (`xla.VMAP_BATCHED_MAX_ATOMS`), so a vmapped
+single-structure program gets it without changes. Larger ones are built one after
+the other with cell lists. The batched build cannot raise for one structure, so the
+vmapped `neighbour_matrix` returns `overflow + 2` for invalid input: check that it
+is 0, not that it is not 1. On an
+RTX 4000 Ada a batch of 1024 64-atom Si cells (cutoff 6 Å) builds in 4 ms
+(3.9 µs a cell), and 1024 2-atom primitive cells in 0.09 ms.
+
 ## GPU memory
 
 The GPU backend allocates from its own caching memory pool: freed buffers stay
