@@ -28,7 +28,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - EXPERIMENTAL `matscipy_neighbours.xla`: `neighbour_matrix` as an XLA FFI call
   for JAX, usable inside `jit` on the CPU and CUDA (built when CMake is given
   `JAX_FFI_INCLUDE_DIR`), and `plan` + `neighbour_matrix_planned`, the
-  device-only CUDA build. `tests/test_xla.py` checks every path against
+  device-only CUDA build. An atom too far away for an int32 cell shift (2^29
+  cells along a periodic axis) is invalid input. `tests/test_xla.py` checks every path against
   `neighbour_list`.
 
 ## [1.1.1] - 2026-12-20

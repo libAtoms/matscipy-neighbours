@@ -35,6 +35,7 @@
 
 #include "error.hh"
 #include "neighbour_list.hh"
+#include "tools.hh"
 
 namespace xla_neighbours {
 
@@ -109,6 +110,11 @@ ffi::Error square_cutoffs(std::vector<double> &cutoffs, double cutoff) {
     return ffi::Error::Success();
 }
 
+ffi::Error too_far_error() {
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                      "matscipy-neighbours: an atom is 2^29 cells away or more along a periodic axis");
+}
+
 }  // namespace xla_neighbours
 
 using namespace xla_neighbours;
@@ -142,6 +148,8 @@ static ffi::Error NeighbourMatrixCpu(ffi::AnyBuffer pos, ffi::AnyBuffer cell,
                                         m > 0 ? pt.data() : nullptr, m, m > 0 ? ty.data() : nullptr, K,
                                         out, matscipy::CellOrder::Linear, matscipy::QUANTITY_SHIFT);
     if (e != matscipy::NL_SUCCESS) return core_error();
+    for (index_t a = 0; a < n; a++)
+        if (matscipy::too_far_away(inv, int(pbc_mask), &r[3 * a])) return too_far_error();
     int32_t *pi = idx->typed_data(), *ps = shift->typed_data(), *pc = count->typed_data();
     for (index_t a = 0; a < n * K; a++) pi[a] = int32_t(out.idx[a]);
     for (index_t a = 0; a < 3 * n * K; a++) ps[a] = int32_t(out.shift[a]);

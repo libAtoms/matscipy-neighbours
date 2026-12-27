@@ -34,6 +34,7 @@
 #include "error.hh"
 #include "neighbour_list_gpu.hh"
 #include "neighbour_matrix_planned.hh"
+#include "tools.hh"
 #include "types.hh"
 
 using namespace xla_neighbours;
@@ -55,6 +56,15 @@ __global__ void widen(const float *__restrict__ src, double *__restrict__ dst, i
 }
 
 __global__ void set_scalar(int32_t *dst, int32_t v) { *dst = v; }
+
+struct InverseCell { real_t v[9]; };
+
+/* *flag = 1 if an atom is too far away for an int32 cell shift (set to 0 before). */
+__global__ void flag_too_far(const real_t *r, InverseCell inv, int pbc_mask, index_t n, int32_t *flag) {
+    for (index_t a = blockIdx.x * index_t(blockDim.x) + threadIdx.x; a < n;
+         a += index_t(blockDim.x) * gridDim.x)
+        if (matscipy::too_far_away(inv.v, pbc_mask, &r[3 * a])) *flag = 1;
+}
 
 int grid_for(index_t n) { return int(std::min<index_t>((n + 255) / 256, 65535)); }
 
@@ -144,8 +154,19 @@ static ffi::Error NeighbourMatrixCuda(cudaStream_t stream, ffi::AnyBuffer pos, f
     req.device_id = dev;
     matscipy::NeighbourMatrixDevice out;
     auto e = matscipy::neighbour_matrix_gpu_device(req, K, out, matscipy::QUANTITY_SHIFT);
-    if (r64) cudaFree(r64);                                      /* the build synchronised the device */
+    int32_t far = 0;
+    if (e == matscipy::NL_SUCCESS) {                             /* the flag borrows `overflow` */
+        InverseCell ic;
+        std::copy(inv, inv + 9, ic.v);
+        set_scalar<<<1, 1, 0, stream>>>(overflow->typed_data(), 0);
+        flag_too_far<<<grid_for(n), 256, 0, stream>>>(req.positions, ic, int(pbc_mask), n, overflow->typed_data());
+        ce = cudaMemcpyAsync(&far, overflow->typed_data(), sizeof(far), cudaMemcpyDeviceToHost, stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+    }
+    if (r64) cudaFree(r64);                                      /* the device is done with it */
     if (e != matscipy::NL_SUCCESS) return core_error();
+    if (ce != cudaSuccess) return cuda_error(ce, "checking positions");
+    if (far) return too_far_error();
     narrow<<<grid_for(n * K), 256, 0, stream>>>(out.idx.data(), idx->typed_data(), n * K);
     narrow<<<grid_for(3 * n * K), 256, 0, stream>>>(out.shift.data(), shift->typed_data(), 3 * n * K);
     narrow<<<grid_for(n), 256, 0, stream>>>(out.count.data(), count->typed_data(), n);

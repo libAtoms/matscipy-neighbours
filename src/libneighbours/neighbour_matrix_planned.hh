@@ -80,8 +80,8 @@ error_t layout_neighbour_matrix(index_t nat, index_t K, index_t n1, index_t n2, 
    positions' dtype), otherwise both null. d_workspace [plan.workspace_bytes,
    256-byte aligned]. Device outputs, written on the stream: idx [nat K], shift
    [3 nat K], count [nat] (int32), status [2]: status[0] = some row has more than
-   K neighbours (clipped); status[1] = invalid input (a non-finite position, a
-   degenerate cell, a type out of range or a per-type cutoff above plan.cutoff),
+   K neighbours (clipped); status[1] = invalid input (a non-finite position, one
+   2^29 cells away or more along a periodic axis, a degenerate cell, a type out of range or a per-type cutoff above plan.cutoff),
    counts then 0. Returns once enqueued: nothing is waited for or read back; only
    enqueue errors (a bad launch) are reported. */
 error_t neighbour_matrix_gpu_planned(const NeighbourMatrixPlan &plan, const void *d_positions,

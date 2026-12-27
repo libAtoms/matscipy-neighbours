@@ -182,8 +182,8 @@ XLA's stream with no host synchronisation, allocation or read-back. It is
 declared CUDA-graph compatible, so a rebuild inside `lax.cond` in a jitted MD
 loop stays on the device (no host round trip per step). The cell may change
 between builds (NPT); plan again if it changes a lot. Its flags are a device
-array `status = (overflow, invalid)`: invalid input (non-finite positions, a
-degenerate cell, a type out of range) sets `invalid` where the regular build
+array `status = (overflow, invalid)`: invalid input (non-finite positions, an
+atom 2^29 cells away or more along a periodic axis, a degenerate cell, a type out of range) sets `invalid` where the regular build
 raises.
 
 ```python
