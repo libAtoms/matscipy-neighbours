@@ -42,6 +42,9 @@ ffi::Error check_batched_inputs(const ffi::AnyBuffer &pos, const ffi::AnyBuffer 
    which would silently cut it short. */
 ffi::Error square_cutoffs(std::vector<double> &cutoffs, double cutoff);
 
+/* The error for an atom whose cell shift would not fit in the int32 output. */
+ffi::Error too_far_error();
+
 /* A host float32 or float64 buffer as doubles. */
 void to_double(const ffi::AnyBuffer &b, std::vector<double> &out);
 
