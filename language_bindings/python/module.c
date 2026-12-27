@@ -55,7 +55,16 @@ static PyMethodDef module_methods[] = {
     { "neighbour_matrix_dlpack", (PyCFunction) py_neighbour_matrix_dlpack,
       METH_VARARGS,
       "Dense fixed-capacity (n x K) neighbour list as DLPack capsules "
-      "(idx, dist, count) plus an overflow flag." },
+      "(idx, dist, shift, count) plus an overflow flag." },
+    { "first_neighbours_dlpack", (PyCFunction) py_first_neighbours_dlpack,
+      METH_VARARGS,
+      "Row-start array of a sorted device index array, computed on its GPU and "
+      "returned as a DLPack capsule." },
+    { "segment_sum_dlpack", (PyCFunction) py_segment_sum_dlpack, METH_VARARGS,
+      "Per-segment sums (and optionally the total) over row starts, host or "
+      "device, as DLPack capsules." },
+    { "empty_gpu_cache", (PyCFunction) py_empty_gpu_cache, METH_NOARGS,
+      "Return GPU memory cached by the library's allocator to the driver." },
     { "clone_device", (PyCFunction) py_clone_device, METH_VARARGS,
       "Snapshot (n, 3) device positions into a reusable device-reference "
       "capsule (Verlet-skin reference)." },
@@ -90,7 +99,8 @@ static PyMethodDef module_methods[] = {
     #define MOD_INIT(name) PyMODINIT_FUNC PyInit_##name(void)
     #define MOD_DEF(ob, name, methods, doc) \
         static struct PyModuleDef moduledef = { \
-            PyModuleDef_HEAD_INIT, name, doc, -1, methods, }; \
+            PyModuleDef_HEAD_INIT, name, doc, -1, methods, \
+            NULL, NULL, NULL, NULL }; \
         ob = PyModule_Create(&moduledef);
 #else
     #define MOD_INIT(name) PyMODINIT_FUNC init##name(void)

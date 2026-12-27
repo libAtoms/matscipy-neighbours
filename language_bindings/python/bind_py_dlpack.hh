@@ -42,6 +42,17 @@ PyObject *py_clone_device(PyObject *self, PyObject *args);
 PyObject *py_needs_rebuild(PyObject *self, PyObject *args);
 PyObject *py_dlpack_item(PyObject *self, PyObject *args);
 
+/* Row-start array of a sorted device index array (first_neighbours), computed
+   on its GPU and returned as a DLPack capsule. */
+PyObject *py_first_neighbours_dlpack(PyObject *self, PyObject *args);
+
+/* Per-segment sums (and optionally the total) of a host or device array over
+   row starts from first_neighbours, as DLPack capsules. */
+PyObject *py_segment_sum_dlpack(PyObject *self, PyObject *args);
+
+/* Return GPU memory cached by the library's allocator to the driver. */
+PyObject *py_empty_gpu_cache(PyObject *self, PyObject *args);
+
 #ifdef __cplusplus
 }
 #endif

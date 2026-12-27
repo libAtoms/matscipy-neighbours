@@ -107,20 +107,45 @@ error_t neighbour_count_gpu_device(const NeighbourListRequest &req,
  * suitable for frameworks that compile for fixed shapes (e.g. JAX). The buffers
  * stay on the device for zero-copy export. `overflow` is true if any atom has
  * more than max_neighbours neighbours (rows clipped; retry with a larger
- * capacity). Unused slots are 0; mask them with `count`.
+ * capacity). Only the first min(count, max_neighbours) slots of a row are
+ * defined; the unused slots are not cleared, so mask them with `count`.
+ *
+ * The matrix is filled in a single pass of the cell-list search (one thread
+ * per atom writes its own row), without an intermediate pair list. The order
+ * of the neighbours within a row is unspecified and may differ between runs
+ * (atoms within a cell are ordered by atomic insertion); consumers must treat
+ * a row as a set.
+ *
+ * `quantities` selects the per-slot extras, any combination of
+ * QUANTITY_DISTVEC (`dist`) and QUANTITY_SHIFT (`shift`); req.quantities is
+ * ignored. Unrequested buffers are empty.
  */
 struct NeighbourMatrixDevice {
     index_t n = 0;
     index_t max_neighbours = 0;
     Array<index_t, DeviceSpace> idx;     /* [n*K] */
-    Array<real_t, DeviceSpace> dist;     /* [n*K*3] */
+    Array<real_t, DeviceSpace> dist;     /* [n*K*3] if QUANTITY_DISTVEC */
+    Array<index_t, DeviceSpace> shift;   /* [n*K*3] if QUANTITY_SHIFT */
     Array<index_t, DeviceSpace> count;   /* [n] */
     bool overflow = false;
 };
 
 error_t neighbour_matrix_gpu_device(const NeighbourListRequest &req,
                                     index_t max_neighbours,
-                                    NeighbourMatrixDevice &out);
+                                    NeighbourMatrixDevice &out,
+                                    int quantities = QUANTITY_DISTVEC);
+
+/*
+ * Device version of first_neighbours (first_neighbours.hh): the row-start
+ * array of a pair list whose sorted first-index array `i_n` [nn] is on the
+ * device. `seed` is resized to n + 1 and filled on the device, with the same
+ * values as the host function (-1 for the rows before the first pair).
+ * device_id selects the GPU (-1 = current). Returns NL_INVALID_ARGUMENT for
+ * n < 0, an index outside [0, n) or an unsorted i_n; seed is untouched then.
+ */
+error_t first_neighbours_gpu_device(index_t n, index_t nn, const index_t *i_n,
+                                    Array<index_t, DeviceSpace> &seed,
+                                    int device_id = -1);
 #endif
 
 }  // namespace matscipy

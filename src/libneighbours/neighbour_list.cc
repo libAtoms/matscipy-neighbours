@@ -26,6 +26,7 @@
 #include "cell_list.hh"
 #include "error.hh"
 #include "neighbour_visit.hh"
+#include "parallel.hh"
 #include "tools.hh"
 
 namespace matscipy {
@@ -42,7 +43,7 @@ void build_pairs(const NeighbourContext &ctx, const Query &q, index_t nat,
                  int quantities, NeighbourList &out) {
     std::vector<index_t> offset(nat + 1, 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
+#pragma omp parallel for schedule(dynamic, 256) if(use_parallel(nat))
 #endif
     for (index_t si = 0; si < nat; si++) {
         index_t count = 0;
@@ -67,7 +68,7 @@ void build_pairs(const NeighbourContext &ctx, const Query &q, index_t nat,
     if (want_shift) out.shift.resize(3 * npairs);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
+#pragma omp parallel for schedule(dynamic, 256) if(use_parallel(nat))
 #endif
     for (index_t si = 0; si < nat; si++) {
         const index_t i = ctx.sorted_atom[si];
@@ -96,14 +97,64 @@ void build_pairs(const NeighbourContext &ctx, const Query &q, index_t nat,
 
 }  // namespace
 
-error_t neighbour_list(int quantities, const real_t cell_origin[3],
-                       const real_t cell[9], const real_t inv_cell[9],
-                       const bool pbc[3], index_t nat, const real_t *r,
-                       real_t cutoff, const real_t *per_atom_cutoff,
-                       const real_t *per_type_cutoff_sq, index_t ncutoffs,
-                       const index_t *types, NeighbourList &out,
-                       CellOrder order) {
-    clear_error();
+error_t validate_neighbour_args(index_t nat, real_t cutoff,
+                                const real_t *per_atom_cutoff,
+                                const real_t *per_type_cutoff_sq,
+                                index_t ncutoffs, const index_t *types) {
+    if (nat < 0) {
+        return set_invalid_argument("Number of atoms must be non-negative.");
+    }
+    if (!(cutoff > 0) || !std::isfinite(cutoff)) {
+        return set_invalid_argument(
+            "Cutoff must be finite and positive (are all per-atom radii or "
+            "per-type cutoffs zero?).");
+    }
+    if (per_atom_cutoff) {
+        for (index_t a = 0; a < nat; a++) {
+            if (!(per_atom_cutoff[a] >= 0) || !std::isfinite(per_atom_cutoff[a])) {
+                return set_invalid_argumentf(
+                    "Per-atom cutoff radius of atom %lld is not finite and "
+                    "non-negative.",
+                    static_cast<long long>(a));
+            }
+        }
+    }
+    if (per_type_cutoff_sq) {
+        if (ncutoffs <= 0) {
+            return set_invalid_argument(
+                "Per-type cutoff matrix must have a positive dimension.");
+        }
+        for (index_t k = 0; k < ncutoffs * ncutoffs; k++) {
+            if (!std::isfinite(per_type_cutoff_sq[k])) {
+                return set_invalid_argument(
+                    "Per-type cutoff matrix contains a non-finite entry.");
+            }
+        }
+        if (!types) {
+            return set_invalid_argument(
+                "Per-type cutoffs require a per-atom type array.");
+        }
+        for (index_t a = 0; a < nat; a++) {
+            if (types[a] < 0 || types[a] >= ncutoffs) {
+                return set_invalid_argumentf(
+                    "Type %lld of atom %lld is outside the %lldx%lld per-type "
+                    "cutoff matrix.",
+                    static_cast<long long>(types[a]), static_cast<long long>(a),
+                    static_cast<long long>(ncutoffs),
+                    static_cast<long long>(ncutoffs));
+            }
+        }
+    }
+    return NL_SUCCESS;
+}
+
+static error_t neighbour_list_body(int quantities, const real_t cell_origin[3],
+                                   const real_t cell[9], const real_t inv_cell[9],
+                                   const bool pbc[3], index_t nat, const real_t *r,
+                                   real_t cutoff, const real_t *per_atom_cutoff,
+                                   const real_t *per_type_cutoff_sq,
+                                   index_t ncutoffs, const index_t *types,
+                                   NeighbourList &out, CellOrder order) {
 
     out.first.clear();
     out.secnd.clear();
@@ -111,6 +162,10 @@ error_t neighbour_list(int quantities, const real_t cell_origin[3],
     out.absdist.clear();
     out.shift.clear();
     out.npairs = 0;
+
+    error_t status = validate_neighbour_args(nat, cutoff, per_atom_cutoff,
+                                             per_type_cutoff_sq, ncutoffs, types);
+    if (status != NL_SUCCESS) return status;
 
     /* The grid (definition + binning). Resolution/bins/len are derived from the
        cutoff; the cutoff itself stays a query parameter (below), not in the
@@ -122,14 +177,22 @@ error_t neighbour_list(int quantities, const real_t cell_origin[3],
     }
     const index_t n1 = cg.n1, n2 = cg.n2, n3 = cg.n3;
 
-    /* Raw (un-wrapped) cell coordinate of every atom, computed once. */
+    /* Raw (un-wrapped) cell coordinate of every atom, computed once. A
+       non-finite position would bin to garbage and (as NaN) defeat the
+       distance test, so reject it here. */
     std::vector<index_t> raw(3 * nat);
+    bool all_finite = true;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) reduction(&& : all_finite) if(use_parallel(nat))
 #endif
     for (index_t a = 0; a < nat; a++) {
+        all_finite = all_finite && std::isfinite(r[3 * a]) &&
+                     std::isfinite(r[3 * a + 1]) && std::isfinite(r[3 * a + 2]);
         position_to_cell_index(cell_origin, inv_cell, &r[3 * a], n1, n2, n3,
                                &raw[3 * a], &raw[3 * a + 1], &raw[3 * a + 2]);
+    }
+    if (!all_finite) {
+        return set_invalid_argument("Positions must be finite.");
     }
 
     /* Bin the atoms (dense CSR, or hashed compact for huge/sparse grids). */
@@ -142,7 +205,7 @@ error_t neighbour_list(int quantities, const real_t cell_origin[3],
     std::vector<real_t> per_atom_s(per_atom_cutoff ? nat : 0);
     std::vector<index_t> types_s(types ? nat : 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(use_parallel(nat))
 #endif
     for (index_t s = 0; s < nat; s++) {
         const index_t a = cg.sorted_atom[s];
@@ -203,28 +266,64 @@ error_t neighbour_list(int quantities, const real_t cell_origin[3],
     return NL_SUCCESS;
 }
 
-error_t neighbour_matrix(const real_t cell_origin[3], const real_t cell[9],
-                         const real_t inv_cell[9], const bool pbc[3], index_t nat,
-                         const real_t *positions, real_t cutoff,
-                         const real_t *per_atom_cutoff,
-                         const real_t *per_type_cutoff_sq, index_t ncutoffs,
-                         const index_t *types, index_t max_neighbours,
-                         NeighbourMatrix &out, CellOrder order) {
+error_t neighbour_list(int quantities, const real_t cell_origin[3],
+                       const real_t cell[9], const real_t inv_cell[9],
+                       const bool pbc[3], index_t nat, const real_t *r,
+                       real_t cutoff, const real_t *per_atom_cutoff,
+                       const real_t *per_type_cutoff_sq, index_t ncutoffs,
+                       const index_t *types, NeighbourList &out,
+                       CellOrder order) {
+    clear_error();
+    return catch_out_of_memory("Out of memory building the neighbour list.", [&] {
+        return neighbour_list_body(quantities, cell_origin, cell, inv_cell, pbc,
+                                   nat, r, cutoff, per_atom_cutoff,
+                                   per_type_cutoff_sq, ncutoffs, types, out,
+                                   order);
+    });
+}
+
+static error_t neighbour_matrix_body(const real_t cell_origin[3],
+                                     const real_t cell[9],
+                                     const real_t inv_cell[9], const bool pbc[3],
+                                     index_t nat, const real_t *positions,
+                                     real_t cutoff, const real_t *per_atom_cutoff,
+                                     const real_t *per_type_cutoff_sq,
+                                     index_t ncutoffs, const index_t *types,
+                                     index_t max_neighbours, NeighbourMatrix &out,
+                                     CellOrder order, int quantities) {
     const index_t K = max_neighbours;
+    const bool wD = quantities & QUANTITY_DISTVEC;
+    const bool wS = quantities & QUANTITY_SHIFT;
     out.n = nat;
     out.max_neighbours = K;
-    out.idx.assign((size_t)nat * K, 0);
-    out.dist.assign((size_t)nat * K * 3, 0.0);
-    out.count.assign(nat, 0);
+    out.idx.clear();
+    out.dist.clear();
+    out.shift.clear();
+    out.count.clear();
     out.overflow = false;
+
+    error_t status = validate_neighbour_args(nat, cutoff, per_atom_cutoff,
+                                             per_type_cutoff_sq, ncutoffs, types);
+    if (status != NL_SUCCESS) return status;
+    if (K < 0) {
+        return set_invalid_argument("max_neighbours must be non-negative.");
+    }
+
+    /* std::vector value-initialises, so the unused slots happen to be 0 here;
+       the contract leaves them unspecified (the GPU path does not clear). */
+    out.idx.resize((size_t)nat * K);
+    if (wD) out.dist.resize((size_t)nat * K * 3);
+    if (wS) out.shift.resize((size_t)nat * K * 3);
+    out.count.assign(nat, 0);
     if (nat <= 0) return NL_SUCCESS;
 
     /* The dense matrix is a reshape of the pair list: build the pairs, then
        scatter each into its atom's row. */
     NeighbourList nl;
-    error_t e = neighbour_list(
-        QUANTITY_FIRST | QUANTITY_SECOND | QUANTITY_DISTVEC, cell_origin, cell,
-        inv_cell, pbc, nat, positions, cutoff, per_atom_cutoff,
+    error_t e = neighbour_list_body(
+        QUANTITY_FIRST | QUANTITY_SECOND | (wD ? QUANTITY_DISTVEC : 0) |
+            (wS ? QUANTITY_SHIFT : 0),
+        cell_origin, cell, inv_cell, pbc, nat, positions, cutoff, per_atom_cutoff,
         per_type_cutoff_sq, ncutoffs, types, nl, order);
     if (e != NL_SUCCESS) return e;
 
@@ -235,7 +334,7 @@ error_t neighbour_matrix(const real_t cell_origin[3], const real_t cell[9],
 
     bool overflow = false;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|| : overflow)
+#pragma omp parallel for schedule(static) reduction(|| : overflow) if(use_parallel(nat))
 #endif
     for (index_t i = 0; i < nat; i++) {
         const index_t deg = off[i + 1] - off[i];
@@ -244,13 +343,32 @@ error_t neighbour_matrix(const real_t cell_origin[3], const real_t cell[9],
         const index_t m = deg < K ? deg : K;
         for (index_t s = 0; s < m; s++) {
             const index_t p = off[i] + s;
-            out.idx[(size_t)i * K + s] = nl.secnd[p];
-            for (int k = 0; k < 3; k++)
-                out.dist[((size_t)i * K + s) * 3 + k] = nl.distvec[3 * p + k];
+            const size_t slot = (size_t)i * K + s;
+            out.idx[slot] = nl.secnd[p];
+            for (int k = 0; k < 3; k++) {
+                if (wD) out.dist[slot * 3 + k] = nl.distvec[3 * p + k];
+                if (wS) out.shift[slot * 3 + k] = nl.shift[3 * p + k];
+            }
         }
     }
     out.overflow = overflow;
     return NL_SUCCESS;
+}
+
+error_t neighbour_matrix(const real_t cell_origin[3], const real_t cell[9],
+                         const real_t inv_cell[9], const bool pbc[3], index_t nat,
+                         const real_t *positions, real_t cutoff,
+                         const real_t *per_atom_cutoff,
+                         const real_t *per_type_cutoff_sq, index_t ncutoffs,
+                         const index_t *types, index_t max_neighbours,
+                         NeighbourMatrix &out, CellOrder order, int quantities) {
+    clear_error();
+    return catch_out_of_memory("Out of memory building the neighbour matrix.", [&] {
+        return neighbour_matrix_body(cell_origin, cell, inv_cell, pbc, nat,
+                                     positions, cutoff, per_atom_cutoff,
+                                     per_type_cutoff_sq, ncutoffs, types,
+                                     max_neighbours, out, order, quantities);
+    });
 }
 
 }  // namespace matscipy
