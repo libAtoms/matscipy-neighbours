@@ -269,3 +269,76 @@ def test_without_gpu_backend():
         device_neighbor_list()
     with pytest.raises(RuntimeError, match="without a GPU backend"):
         _ext.clone_device(np.zeros((1, 3)))
+
+
+# ------------------------------------------- JAX arrays that stay on the GPU
+
+@pytest.fixture
+def jax_gpu():
+    """JAX with 64-bit types, computing on a GPU."""
+    if not _gpu:
+        pytest.skip("no CuPy, no device, or built without a GPU backend")
+    jax = pytest.importorskip("jax")
+    try:
+        gpu = jax.devices("gpu")[0]
+    except RuntimeError:
+        pytest.skip("JAX has no GPU backend")
+    x64 = jax.config.jax_enable_x64
+    jax.config.update("jax_enable_x64", True)
+    with jax.default_device(gpu):
+        yield jax
+    jax.config.update("jax_enable_x64", x64)
+
+
+def _on_gpu(x):
+    return all(d.platform == "gpu" for d in x.devices())
+
+
+def test_jax_in_and_out(jax_gpu, system):
+    jnp = jax_gpu.numpy
+    positions, cell, pbc = system
+    r, c = jnp.asarray(positions), jnp.asarray(cell)
+    result = device_neighbor_list().build_device(r, c, pbc, CUTOFF,
+                                                 max_capacity=20000)
+    i, j, S = (jnp.from_dlpack(result.get(q)) for q in "ijS")
+    mask = jnp.from_dlpack(result.mask())
+    assert all(map(_on_gpu, (r, i, j, S, mask)))
+
+    @jax_gpu.jit
+    def energy(r):
+        d2 = ((r[j] - r[i] + S @ c)**2).sum(1)
+        return jnp.where(mask, jnp.exp(-jnp.where(mask, d2, 0.0)), 0.0).sum()
+
+    d = neighbour_list("d", positions=positions, cell=cell, pbc=pbc,
+                       cutoff=CUTOFF)
+    assert int(mask.sum()) == result.n_edges == len(d) > 0
+    np.testing.assert_allclose(energy(r), np.exp(-d**2).sum(), rtol=1e-12)
+
+
+def test_flag_inside_jit(jax_gpu, system):
+    jnp = jax_gpu.numpy
+    positions, cell, pbc = system
+    r = jnp.asarray(positions)
+    backend = device_neighbor_list()
+    backend.build_device(r, cell, pbc, CUTOFF)
+    branch = jax_gpu.jit(
+        lambda flag: jax_gpu.lax.cond(flag[0] != 0, lambda: 1, lambda: 0))
+    for shift, expected in ((0.0, 0), (0.29, 0), (0.31, 1), (np.nan, 1)):
+        flag = jnp.from_dlpack(
+            backend.needs_rebuild(r.at[-1, 2].add(shift), skin=0.3))
+        assert _on_gpu(flag) and int(branch(flag)) == expected
+
+
+def test_reference_survives_reuse_of_memory(jax_gpu, system):
+    """JAX may reuse the memory of the positions after the build."""
+    jnp = jax_gpu.numpy
+    positions, cell, pbc = system
+    move = jax_gpu.jit(lambda r: r + 0.1, donate_argnums=0)
+    backend = device_neighbor_list()
+    for k in range(50):
+        r = jnp.asarray(positions) + k
+        backend.build_device(r, cell, pbc, CUTOFF)
+        r = move(r)
+        assert not backend.needs_rebuild(r, skin=0.3)
+        r = move(r)
+        assert backend.needs_rebuild(r, skin=0.3)
